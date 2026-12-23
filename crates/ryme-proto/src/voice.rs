@@ -1,16 +1,24 @@
 use crate::ProtoError;
 
-pub const VOICE_VERSION: u8 = 1;
+pub const VOICE_VERSION: u8 = 2;
 /// version, speaker, sequence, timestamp, flags.
 pub const VOICE_HEADER: usize = 14;
 pub const MAX_VOICE_PAYLOAD: usize = 1000;
 /// Reserved. Set when the Opus bytes are encrypted for the room, not the server.
 pub const VOICE_ENCRYPTED: u8 = 0b0000_0001;
+/// The talker stopped after this packet. Without it a pause looks like loss.
+pub const VOICE_LAST: u8 = 0b0000_0010;
+/// Speech from just before the talker was noticed, so it was sent late on
+/// purpose. Its arrival says nothing about the network.
+pub const VOICE_EARLY: u8 = 0b0000_0100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoicePacket {
     pub speaker: u32,
+    /// Counts packets sent. A hole in it is a lost packet.
     pub seq: u32,
+    /// When the first sample was captured, in samples at 48 kHz. It keeps
+    /// running while nobody talks.
     pub timestamp: u32,
     pub flags: u8,
     pub payload: Vec<u8>,
@@ -148,7 +156,7 @@ mod tests {
     #[test]
     fn wrong_version_is_rejected() {
         let mut bytes = encode_voice(&sample()).unwrap();
-        bytes[0] = 2;
+        bytes[0] = VOICE_VERSION - 1;
         assert_eq!(decode_voice(&bytes).unwrap_err(), ProtoError::Version);
     }
 

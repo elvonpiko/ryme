@@ -125,7 +125,7 @@ impl Server {
                     tokio::spawn(async move {
                         let handshake = async {
                             stream.set_nodelay(true).map_err(|_| ())?;
-                            crate::queue::limit_send_buffer(&stream);
+                            crate::transport::limit_unsent(&stream);
                             match tokio::time::timeout(Duration::from_secs(5), acceptor.accept(stream)).await {
                                 Ok(Ok(tls)) => Ok(tls),
                                 _ => Err(()),
@@ -159,7 +159,7 @@ fn listen(addr: SocketAddr, identity: &Identity) -> Result<quinn::Endpoint, Serv
     let quic = quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
         .map_err(|err| ServerError::Message(err.to_string()))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic));
-    server.transport_config(Arc::new(identity::datagram_transport()));
+    server.transport_config(Arc::new(crate::transport::quic()));
     quinn::Endpoint::server(server, addr).map_err(|err| ServerError::Message(err.to_string()))
 }
 

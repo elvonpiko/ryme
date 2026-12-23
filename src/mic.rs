@@ -1,0 +1,284 @@
+//! Microphone samples in, voice packets out.
+//!
+//! One 10 ms frame at a time: remove rumble, find out whether it is speech,
+//! remove the room if asked, bring the level to where a listener expects it,
+//! and send it in 20 ms Opus packets while somebody is talking.
+
+use std::collections::VecDeque;
+
+use magnum_opus::{Application, Bitrate, Channels, Encoder};
+use nnnoiseless::DenoiseState;
+use ryme_proto::{encode_voice, VoicePacket, VOICE_EARLY, VOICE_LAST};
+
+use crate::dsp::{peak, rms, HighPass, Limiter, FRAME, RATE};
+use crate::playout::PACKET;
+
+const BITRATE: i32 = 64_000;
+/// Frames kept from before speech was noticed. The first consonant is in them.
+const BEFORE: usize = 4;
+/// Quiet frames sent after speech. Shorter chops the ends of words.
+const HOLD: u32 = 25;
+
+/// Speech in the middle of a word sits about here, 18 dB below full scale.
+const LEVEL: f32 = 0.12;
+const GAIN: (f32, f32) = (0.5, 16.0);
+const FIRST_GAIN: f32 = 2.0;
+
+type Pcm = [f32; FRAME];
+
+/// What the person chose, read again for every frame.
+#[derive(Clone, Copy)]
+pub struct How {
+    /// In the room, not muted, and push-to-talk is up to `held`.
+    pub open: bool,
+    /// The talk key is down. Everything is sent, as asked.
+    pub held: bool,
+    /// Soften noise.
+    pub clean: bool,
+    /// How much of the microphone to keep. Below one while speakers are loud.
+    pub keep: f32,
+}
+
+pub struct Mic {
+    high: HighPass,
+    denoise: Box<DenoiseState<'static>>,
+    level: Level,
+    limiter: Limiter,
+    kept: f32,
+    notice: Notice,
+    recent: VecDeque<Pcm>,
+    encoder: Encoder,
+    /// First half of a packet.
+    half: Option<Pcm>,
+    talking: bool,
+    seq: u32,
+    /// Capture time of the current frame.
+    clock: u32,
+}
+
+impl Mic {
+    pub fn new() -> Option<Self> {
+        let mut encoder = Encoder::new(RATE, Channels::Mono, Application::Voip).ok()?;
+        encoder.set_bitrate(Bitrate::Bits(BITRATE)).ok()?;
+        encoder.set_vbr(true).ok()?;
+        // Each packet carries a small copy of the one before it, so a single
+        // loss is rebuilt instead of guessed.
+        encoder.set_inband_fec(true).ok()?;
+        encoder.set_packet_loss_perc(8).ok()?;
+        Some(Self {
+            high: HighPass::new(70.0),
+            denoise: DenoiseState::new(),
+            level: Level::new(),
+            limiter: Limiter::new(),
+            kept: 1.0,
+            notice: Notice::new(),
+            recent: VecDeque::with_capacity(BEFORE),
+            encoder,
+            half: None,
+            talking: false,
+            seq: 0,
+            clock: 0,
+        })
+    }
+
+    pub fn talking(&self) -> bool {
+        self.talking
+    }
+
+    /// Captured sound was thrown away. The clock still has to pass over it.
+    pub fn skip(&mut self, samples: u32) {
+        self.clock = self.clock.wrapping_add(samples);
+    }
+
+    /// Take one frame, and hand each finished packet to `send`. Returns the
+    /// peak after processing, which is what the meter shows.
+    pub fn frame(&mut self, input: &Pcm, how: How, mut send: impl FnMut(Vec<u8>)) -> f32 {
+        let mut pcm = *input;
+        self.high.run(&mut pcm);
+        // The detector is the same network that removes the room, so it runs
+        // either way. It works in 16-bit units.
+        let loud = pcm.map(|sample| sample * 32_768.0);
+        let mut clean = [0.0; FRAME];
+        let speech = self.denoise.process_frame(&mut clean, &loud);
+        if how.clean {
+            pcm = clean.map(|sample| sample / 32_768.0);
+        }
+        ramp(&mut pcm, std::mem::replace(&mut self.kept, how.keep), how.keep);
+        let level = rms(&pcm);
+        let noticed = self.notice.tick(speech, level);
+        self.level
+            .run(&mut pcm, level, speech > 0.8 && how.keep > 0.99);
+        self.limiter.run(&mut pcm);
+        let shown = peak(&pcm);
+
+        if self.recent.len() == BEFORE {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(pcm);
+
+        let on = how.open && (how.held || noticed);
+        match (self.talking, on) {
+            (false, true) => self.begin(&mut send),
+            (true, true) => self.add(pcm, 0, &mut send),
+            (true, false) => self.finish(pcm, how.open, &mut send),
+            (false, false) => {}
+        }
+        if !how.open {
+            // What was said while muted stays here.
+            self.recent.clear();
+        }
+        self.clock = self.clock.wrapping_add(FRAME as u32);
+        shown
+    }
+
+    fn begin(&mut self, send: &mut impl FnMut(Vec<u8>)) {
+        self.talking = true;
+        self.half = None;
+        let _ = self.encoder.reset_state();
+        let frames: Vec<Pcm> = self.recent.drain(..).collect();
+        let now = self.clock;
+        for (index, pcm) in frames.iter().enumerate() {
+            let ago = frames.len() - 1 - index;
+            self.clock = now.wrapping_sub((ago * FRAME) as u32);
+            self.add(*pcm, if ago > 0 { VOICE_EARLY } else { 0 }, send);
+        }
+        self.clock = now;
+    }
+
+    fn add(&mut self, pcm: Pcm, flags: u8, send: &mut impl FnMut(Vec<u8>)) {
+        match self.half.take() {
+            None => self.half = Some(pcm),
+            Some(first) => {
+                let start = self.clock.wrapping_sub(FRAME as u32);
+                self.packet(&first, &pcm, start, flags, send);
+            }
+        }
+    }
+
+    fn finish(&mut self, mut pcm: Pcm, open: bool, send: &mut impl FnMut(Vec<u8>)) {
+        self.talking = false;
+        if !open {
+            // Muted in the middle of a word. Nothing after the click is sent.
+            pcm.fill(0.0);
+        }
+        let silent = [0.0; FRAME];
+        match self.half.take() {
+            Some(mut first) => {
+                if !open {
+                    ramp(&mut first, 1.0, 0.0);
+                }
+                let start = self.clock.wrapping_sub(FRAME as u32);
+                self.packet(&first, &pcm, start, VOICE_LAST, send);
+            }
+            None => self.packet(&pcm, &silent, self.clock, VOICE_LAST, send),
+        }
+    }
+
+    fn packet(
+        &mut self,
+        first: &Pcm,
+        second: &Pcm,
+        timestamp: u32,
+        flags: u8,
+        send: &mut impl FnMut(Vec<u8>),
+    ) {
+        let mut pcm = [0.0; PACKET];
+        pcm[..FRAME].copy_from_slice(first);
+        pcm[FRAME..].copy_from_slice(second);
+        let mut opus = [0u8; 1000];
+        let Ok(size) = self.encoder.encode_float(&pcm, &mut opus) else {
+            return;
+        };
+        let packet = VoicePacket {
+            speaker: 0,
+            seq: self.seq,
+            timestamp,
+            flags,
+            payload: opus[..size].to_vec(),
+        };
+        if let Ok(packet) = encode_voice(&packet) {
+            self.seq = self.seq.wrapping_add(1);
+            send(packet);
+        }
+    }
+}
+
+/// Decides when somebody is talking.
+struct Notice {
+    hold: u32,
+    /// The quiet level of this room.
+    floor: f32,
+}
+
+impl Notice {
+    fn new() -> Self {
+        Self {
+            hold: 0,
+            floor: 0.001,
+        }
+    }
+
+    /// Starting takes a clear sign. Continuing takes much less, or a soft
+    /// syllable in the middle of a sentence would end it.
+    fn tick(&mut self, speech: f32, level: f32) -> bool {
+        let above = level > (self.floor * 4.0).max(0.002);
+        self.floor = if level < self.floor {
+            self.floor * 0.9 + level * 0.1
+        } else {
+            // A fan that starts is learned in a second or two. A long sentence
+            // is not mistaken for one.
+            (self.floor * if speech < 0.5 { 1.01 } else { 1.001 }).min(0.02)
+        }
+        .max(0.000_01);
+        let sign = if self.hold > 0 {
+            speech > 0.5 || (speech > 0.25 && above)
+        } else {
+            level > 0.0005 && (speech > 0.7 || (speech > 0.5 && above))
+        };
+        if sign {
+            self.hold = HOLD;
+        } else {
+            self.hold = self.hold.saturating_sub(1);
+        }
+        self.hold > 0
+    }
+}
+
+/// Brings quiet microphones up and hot ones down, only from speech. Following
+/// everything would raise the room in each pause.
+struct Level {
+    speech: Option<f32>,
+    gain: f32,
+}
+
+impl Level {
+    fn new() -> Self {
+        Self {
+            speech: None,
+            gain: FIRST_GAIN,
+        }
+    }
+
+    fn run(&mut self, pcm: &mut Pcm, level: f32, speech: bool) {
+        let from = self.gain;
+        if speech && level > 0.0005 {
+            let known = self.speech.unwrap_or(level);
+            // Loud parts count at once and quiet parts slowly, so the level
+            // follows the vowels.
+            let pull = if level > known { 0.2 } else { 0.01 };
+            let known = known + (level - known) * pull;
+            self.speech = Some(known);
+            let want = (LEVEL / known).clamp(GAIN.0, GAIN.1);
+            // Up 8 dB in a second, down 40.
+            self.gain = want.clamp(self.gain * 0.955, self.gain * 1.0093);
+        }
+        ramp(pcm, from, self.gain);
+    }
+}
+
+/// Change the level over the length of the frame. A step would click.
+fn ramp(pcm: &mut Pcm, from: f32, to: f32) {
+    for (n, sample) in pcm.iter_mut().enumerate() {
+        *sample *= from + (to - from) * (n as f32 / FRAME as f32);
+    }
+}

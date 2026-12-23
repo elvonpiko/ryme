@@ -5,14 +5,22 @@ use crate::ProtoError;
 
 /// A full room is 32 names of 128 bytes, plus member fields and 16 room names.
 pub const MAX_FRAME: usize = 16384;
-const CONTROL_VERSION: u8 = 1;
+const CONTROL_VERSION: u8 = 2;
+/// A refusal is written the way the first version wrote it and read from any
+/// version. Otherwise "you need another version" is the message that cannot be
+/// read by the person who needs it.
+const REFUSAL_VERSION: u8 = 1;
 
 pub fn encode_client(msg: &ClientMsg) -> Result<Vec<u8>, ProtoError> {
     encode_frame(msg)
 }
 
 pub fn encode_server(msg: &ServerMsg) -> Result<Vec<u8>, ProtoError> {
-    encode_frame(msg)
+    let mut frame = encode_frame(msg)?;
+    if matches!(msg, ServerMsg::Reject { .. }) {
+        frame[4] = REFUSAL_VERSION;
+    }
+    Ok(frame)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,9 +53,14 @@ pub fn decode_client_frame(buf: &[u8]) -> Result<Option<(ClientMsg, usize)>, Pro
 }
 
 pub fn decode_server_frame(buf: &[u8]) -> Result<Option<(ServerMsg, usize)>, ProtoError> {
-    match decode_frame(buf)? {
-        Some((msg, n)) => Ok(Some((normalize_server(msg)?, n))),
-        None => Ok(None),
+    match decode_frame(buf) {
+        Ok(Some((msg, n))) => Ok(Some((normalize_server(msg)?, n))),
+        Ok(None) => Ok(None),
+        Err(ProtoError::Version) => match decode_body(buf) {
+            Ok((msg @ ServerMsg::Reject { .. }, n)) => Ok(Some((normalize_server(msg)?, n))),
+            _ => Err(ProtoError::Version),
+        },
+        Err(err) => Err(err),
     }
 }
 
@@ -78,14 +91,37 @@ fn decode_frame<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, P
     if buf[4] != CONTROL_VERSION {
         return Err(ProtoError::Version);
     }
-    let msg = postcard::from_bytes(&buf[5..4 + len]).map_err(|_| ProtoError::Codec)?;
-    Ok(Some((msg, 4 + len)))
+    decode_body(buf).map(Some)
+}
+
+/// The whole frame is known to be in `buf`.
+fn decode_body<T: DeserializeOwned>(buf: &[u8]) -> Result<(T, usize), ProtoError> {
+    let end = 4 + u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+    let msg = postcard::from_bytes(&buf[5..end]).map_err(|_| ProtoError::Codec)?;
+    Ok((msg, end))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::control::ClientMsg;
+
+    #[test]
+    fn a_refusal_is_read_across_versions_and_nothing_else_is() {
+        use crate::control::ServerMsg;
+        let refusal = ServerMsg::Reject {
+            reason: "another version".into(),
+        };
+        let mut frame = encode_server(&refusal).unwrap();
+        assert_eq!(frame[4], 1, "what the first clients can read");
+        for version in [1, CONTROL_VERSION, 9] {
+            frame[4] = version;
+            assert_eq!(decode_server_frame(&frame).unwrap().unwrap().0, refusal);
+        }
+        let mut other = encode_server(&ServerMsg::Pong { token: 1 }).unwrap();
+        other[4] = 1;
+        assert_eq!(decode_server_frame(&other).unwrap_err(), ProtoError::Version);
+    }
 
     #[test]
     fn a_full_roster_fits_in_one_frame() {

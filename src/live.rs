@@ -1185,7 +1185,6 @@ fn begin(
                     let guard = slot.lock().unwrap();
                     (guard.input.clone(), guard.output.clone())
                 };
-                let tcp = live.tcp;
                 let ear = crate::ear::open(
                     live.voice,
                     live.me,
@@ -1199,7 +1198,6 @@ fn begin(
                     },
                     &input,
                     &output,
-                    tcp,
                 );
                 let (mic, speakers) = (ear.mic, ear.speakers);
                 {
@@ -1384,7 +1382,6 @@ fn begin(
                                 guard.resume_secret = *resume;
                                 if let Some(ear) = guard.ear.as_ref() {
                                     ear.set_me(*user_id);
-                                    ear.set_tcp(false);
                                 }
                                 let link = guard.link.clone();
                                 let muted = guard.muted;

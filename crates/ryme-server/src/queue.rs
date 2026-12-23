@@ -380,63 +380,6 @@ impl<T> FairReceiver<T> {
     }
 }
 
-/// Ask the kernel for a small TCP send buffer.
-///
-/// The default buffer can hold seconds of voice, so the six-frame queue never
-/// fills and a stall is replayed later. The kernel may raise this floor.
-pub fn limit_send_buffer(stream: &tokio::net::TcpStream) {
-    let bytes: i32 = 4096;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        unsafe extern "C" {
-            fn setsockopt(
-                sockfd: i32,
-                level: i32,
-                optname: i32,
-                optval: *const u8,
-                optlen: u32,
-            ) -> i32;
-        }
-        #[cfg(target_os = "linux")]
-        let (level, name) = (1, 7);
-        #[cfg(not(target_os = "linux"))]
-        let (level, name) = (0xffff, 0x1001);
-        let _ = unsafe {
-            setsockopt(
-                stream.as_raw_fd(),
-                level,
-                name,
-                &bytes as *const i32 as *const u8,
-                4,
-            )
-        };
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::{AsRawSocket, RawSocket};
-        #[link(name = "ws2_32")]
-        unsafe extern "system" {
-            fn setsockopt(
-                s: RawSocket,
-                level: i32,
-                optname: i32,
-                optval: *const i8,
-                optlen: i32,
-            ) -> i32;
-        }
-        let _ = unsafe {
-            setsockopt(
-                stream.as_raw_socket(),
-                0xffff,
-                0x1001,
-                &bytes as *const i32 as *const i8,
-                4,
-            )
-        };
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

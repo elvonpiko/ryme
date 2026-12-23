@@ -110,7 +110,12 @@ pub struct VoicePipe {
     handed: Arc<AtomicU64>,
 }
 
-/// Frames the audio thread has not played yet. A full inbox drops the oldest.
+/// 32 people talking for 160 ms.
+const INBOX: usize = 256;
+
+/// Packets the audio thread has not taken yet, and when each one arrived. That
+/// time is taken here because the audio thread may look a little later. A full
+/// inbox drops the oldest.
 struct Inbox {
     cap: usize,
     items: std::sync::Mutex<std::collections::VecDeque<(Instant, Vec<u8>)>>,
@@ -126,28 +131,14 @@ impl Inbox {
 
     fn push(&self, packet: Vec<u8>) {
         let mut items = self.items.lock().unwrap();
-        let now = Instant::now();
-        while items
-            .front()
-            .is_some_and(|(at, _)| now.duration_since(*at) > crate::queue::VOICE_MAX_AGE)
-        {
-            items.pop_front();
-        }
         while items.len() >= self.cap {
             items.pop_front();
         }
-        items.push_back((now, packet));
+        items.push_back((Instant::now(), packet));
     }
 
-    fn pop(&self) -> Option<Vec<u8>> {
-        let mut items = self.items.lock().unwrap();
-        let now = Instant::now();
-        while let Some((at, packet)) = items.pop_front() {
-            if now.duration_since(at) <= crate::queue::VOICE_MAX_AGE {
-                return Some(packet);
-            }
-        }
-        None
+    fn pop(&self) -> Option<(Instant, Vec<u8>)> {
+        self.items.lock().unwrap().pop_front()
     }
 }
 
@@ -208,7 +199,8 @@ impl VoicePipe {
         }
     }
 
-    pub fn try_recv(&self) -> Option<Vec<u8>> {
+    /// The next packet and when it arrived.
+    pub fn try_recv(&self) -> Option<(Instant, Vec<u8>)> {
         self.incoming.pop()
     }
 }
@@ -641,12 +633,12 @@ async fn finish_quic(
     room: Option<String>,
 ) -> Result<Live, LinkError> {
     let (mut send, mut recv) = conn.open_bi().await.map_err(|_| LinkError::Unreachable)?;
-    if prove_media(&conn, &mut send, &mut recv, pass)
-        .await
-        .is_err()
-    {
+    if let Err(err) = prove_media(&conn, &mut send, &mut recv, pass).await {
         drop_quic(&endpoint, &conn);
-        return Err(LinkError::Unreachable);
+        return Err(match err {
+            LinkError::Rejected(reason) => LinkError::Rejected(reason),
+            _ => LinkError::Unreachable,
+        });
     }
 
     write_msg(
@@ -688,7 +680,7 @@ async fn finish_quic(
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
     let (voice_out_tx, voice_out_rx) = crate::queue::newest(TCP_VOICE_QUEUE);
-    let voice_in = Inbox::new(64);
+    let voice_in = Inbox::new(INBOX);
     let (delay_tx, delay) = tokio::sync::watch::channel(None);
     let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
     let (link, voice) = seat(
@@ -777,7 +769,7 @@ async fn finish_tcp(
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
     let (voice_out_tx, voice_out_rx) = crate::queue::newest(TCP_VOICE_QUEUE);
-    let voice_in = Inbox::new(64);
+    let voice_in = Inbox::new(INBOX);
     let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let clock = std::time::Instant::now();
@@ -860,7 +852,7 @@ async fn dial_tcp(
     stream
         .set_nodelay(true)
         .map_err(|_| LinkError::Unreachable)?;
-    crate::queue::limit_send_buffer(&stream);
+    crate::transport::limit_unsent(&stream);
     let config = tls_client_config(fingerprint).map_err(|_| LinkError::Unreachable)?;
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
     let name =
@@ -1677,8 +1669,8 @@ mod tests {
         inbox.push(vec![1]);
         inbox.push(vec![2]);
         inbox.push(vec![3]);
-        assert_eq!(inbox.pop(), Some(vec![2]));
-        assert_eq!(inbox.pop(), Some(vec![3]));
+        assert_eq!(inbox.pop().map(|(_, packet)| packet), Some(vec![2]));
+        assert_eq!(inbox.pop().map(|(_, packet)| packet), Some(vec![3]));
     }
 
     fn invite(port: u16, fingerprint: [u8; 32], pass: [u8; 32]) -> String {
@@ -1874,7 +1866,7 @@ mod tests {
 
         let start = std::time::Instant::now();
         let got = loop {
-            if let Some(bytes) = jonas.voice.try_recv() {
+            if let Some((_, bytes)) = jonas.voice.try_recv() {
                 break bytes;
             }
             if start.elapsed() > Duration::from_secs(2) {
@@ -2164,7 +2156,7 @@ mod tests {
             })
             .unwrap();
             mouth.voice.send(packet);
-            while let Some(bytes) = ear.voice.try_recv() {
+            while let Some((_, bytes)) = ear.voice.try_recv() {
                 let voice = ryme_proto::decode_voice(&bytes).unwrap();
                 heard = heard.max(voice.seq);
             }
@@ -2174,7 +2166,7 @@ mod tests {
         }
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(2) {
-            if let Some(bytes) = ear.voice.try_recv() {
+            if let Some((_, bytes)) = ear.voice.try_recv() {
                 let voice = ryme_proto::decode_voice(&bytes).unwrap();
                 heard = heard.max(voice.seq);
                 if heard + 15 >= last {
@@ -2190,10 +2182,58 @@ mod tests {
         );
     }
 
+    /// People whose network blocks UDP. A far server must not limit how many
+    /// packets are on the way. This needs a slow loopback, so it is run by hand:
+    ///
+    /// unshare -rn sh -c 'ip link set lo up; tc qdisc add dev lo root netem \
+    ///   delay 50ms; cargo test -p ryme-server far_tcp -- --ignored --nocapture'
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn far_tcp_voice_keeps_up() {
+        let (port, fingerprint, pass, _task) = up().await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let ear = connect_tcp(addr, fingerprint, "Ear", 100, pass, [0; 32])
+            .await
+            .unwrap();
+        let mut mouths = Vec::new();
+        for id in 0..4 {
+            let mouth = connect_tcp(addr, fingerprint, "Mouth", id + 1, pass, [0; 32]);
+            mouths.push(mouth.await.unwrap());
+        }
+        let clock = std::time::Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        let mut late = Vec::new();
+        for turn in 0..1_100u32 {
+            tick.tick().await;
+            if turn % 2 == 0 && turn < 1_000 {
+                for mouth in &mouths {
+                    let packet = ryme_proto::VoicePacket {
+                        speaker: 0,
+                        seq: turn / 2,
+                        timestamp: clock.elapsed().as_micros() as u32,
+                        flags: 0,
+                        payload: vec![0; 160],
+                    };
+                    mouth.voice.send(ryme_proto::encode_voice(&packet).unwrap());
+                }
+            }
+            while let Some((_, packet)) = ear.voice.try_recv() {
+                let sent = ryme_proto::decode_voice(&packet).unwrap().timestamp;
+                late.push((clock.elapsed().as_micros() as u32 - sent) / 1_000);
+            }
+        }
+        late.sort_unstable();
+        let share = late.len() * 100 / 2_000;
+        let (p50, p99) = (late[late.len() / 2], late[late.len() * 99 / 100]);
+        println!("far tcp: {share}% arrived, p50 {p50} ms, p99 {p99} ms");
+        assert!(share >= 98, "only {share}% arrived");
+        assert!(p99 < 150, "{p99} ms");
+    }
+
     async fn wait_voice(live: &Live) -> Vec<u8> {
         let start = std::time::Instant::now();
         loop {
-            if let Some(bytes) = live.voice.try_recv() {
+            if let Some((_, bytes)) = live.voice.try_recv() {
                 return bytes;
             }
             if start.elapsed() > Duration::from_secs(2) {

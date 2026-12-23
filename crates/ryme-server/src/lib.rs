@@ -9,9 +9,12 @@ mod queue;
 mod server;
 mod session;
 mod sums;
+mod transport;
 
 #[cfg(test)]
 mod net_test;
+#[cfg(test)]
+mod path;
 
 pub use identity::{client_config, Door, Identity};
 pub use link::{

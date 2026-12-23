@@ -1,9 +1,9 @@
 //! Microphone in, speakers out.
 //!
-//! The sound callback only moves samples through a lock-free ring. Encoding,
-//! the jitter buffer, and the socket sit on a normal thread, one 10 ms frame
-//! at a time. Opus is 48 kHz mono. A device that runs at another rate is
-//! resampled on that thread.
+//! The sound callback only moves samples through a lock-free ring. Everything
+//! else sits on a normal thread, one 10 ms frame at a time: `mic` turns samples
+//! into packets and `playout` turns packets into samples. A device that runs at
+//! another rate than 48 kHz is resampled on that thread.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -11,27 +11,16 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use magnum_opus::{Application, Bitrate, Channels, Decoder, Encoder};
 use rtrb::{Consumer, Producer, RingBuffer};
-use ryme_proto::{decode_voice, encode_voice, VoicePacket};
 use ryme_server::VoicePipe;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::jitter::{Jitter, Play};
+use crate::dsp::{peak, rms, Rate, FRAME, RATE};
+use crate::mic::{How, Mic};
+pub use crate::playout::Mix;
+use crate::playout::Speakers;
 
-const RATE: u32 = 48_000;
-const FRAME: usize = 480;
 const RING: usize = 16_384;
-// Laptop mics often sit well below a full-scale voice. Lift before the meter
-// and the encoder, then light the ring a little under a quiet speaking level.
-const MIC_GAIN: f32 = 2.5;
-const SPEECH: f32 = 0.015;
-
-#[derive(Clone, Copy)]
-pub struct Mix {
-    pub gain: f32,
-    pub quiet: bool,
-}
 
 pub struct Ear {
     stop: Arc<AtomicBool>,
@@ -54,7 +43,6 @@ pub struct Ear {
     peak: Arc<AtomicU32>,
     tone_left: Arc<AtomicU32>,
     me: Arc<AtomicU32>,
-    tcp: Arc<AtomicBool>,
     pub mic: bool,
     pub speakers: bool,
     thread: Option<JoinHandle<()>>,
@@ -114,11 +102,6 @@ impl Ear {
     /// The seat changed when the call moved from TCP onto QUIC.
     pub fn set_me(&self, me: u32) {
         self.me.store(me, Ordering::Relaxed);
-    }
-
-    /// New speakers take the cushion for the path the call is on now.
-    pub fn set_tcp(&self, tcp: bool) {
-        self.tcp.store(tcp, Ordering::Relaxed);
     }
 
     pub fn set_levels(&self, levels: HashMap<u32, Mix>) {
@@ -298,7 +281,6 @@ pub fn open(
     gate: Gate,
     input: &str,
     output: &str,
-    tcp: bool,
 ) -> Ear {
     let stop = Arc::new(AtomicBool::new(false));
     let muted = Arc::new(AtomicBool::new(gate.muted));
@@ -320,7 +302,6 @@ pub fn open(
     let peak = Arc::new(AtomicU32::new(0));
     let tone_left = Arc::new(AtomicU32::new(0));
     let me_id = Arc::new(AtomicU32::new(me));
-    let tcp_path = Arc::new(AtomicBool::new(tcp));
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let thread = thread::spawn({
         let stop = stop.clone();
@@ -343,7 +324,6 @@ pub fn open(
         let peak = peak.clone();
         let tone_left = tone_left.clone();
         let me_id = me_id.clone();
-        let tcp_path = tcp_path.clone();
         move || {
             run(
                 pipe,
@@ -368,7 +348,6 @@ pub fn open(
                 fail_out,
                 peak,
                 tone_left,
-                tcp_path,
                 ready_tx,
             )
         }
@@ -400,7 +379,6 @@ pub fn open(
         peak,
         tone_left,
         me: me_id,
-        tcp: tcp_path,
         mic: opened.mic,
         speakers: opened.speakers,
         thread: Some(thread),
@@ -433,14 +411,14 @@ fn run(
     applied_out: Arc<Mutex<String>>,
     fail_in: Arc<AtomicBool>,
     fail_out: Arc<AtomicBool>,
-    peak: Arc<AtomicU32>,
+    peak_out: Arc<AtomicU32>,
     tone_left: Arc<AtomicU32>,
-    tcp: Arc<AtomicBool>,
     ready: std::sync::mpsc::SyncSender<Opened>,
 ) {
     let cap_rates = Arc::new(AtomicU32::new(0));
     let play_rates = Arc::new(AtomicU32::new(0));
     let play_need = Arc::new(AtomicU32::new(0));
+    raise_priority();
     let deadline = Instant::now() + Duration::from_secs(2);
     let capture = spawn_capture(
         stop.clone(),
@@ -468,534 +446,198 @@ fn run(
         speakers: speakers_on,
     });
 
-    let mut encoder = Encoder::new(RATE, Channels::Mono, Application::Voip).ok();
-    if let Some(encoder) = encoder.as_mut() {
-        let _ = encoder.set_bitrate(Bitrate::Bits(64_000));
-        let _ = encoder.set_vbr(true);
-        let _ = encoder.set_inband_fec(true);
-        let _ = encoder.set_packet_loss_perc(8);
-    }
-    let mut tone = Tone::new();
-    let mut speakers: HashMap<u32, Mouth> = HashMap::new();
+    let mut sender = Mic::new();
+    let mut speakers = Speakers::new();
     let mut shown: HashMap<u32, bool> = HashMap::new();
-    let mut mine = Meter::default();
-    let mut seq = 0u32;
-    let mut cap_pace = Pace::new(cap_rate, RATE);
-    let mut play_pace = Pace::new(RATE, play_rate);
+    let mut cap_pace = Rate::new(cap_rate, RATE);
+    let mut play_pace = Rate::new(RATE, play_rate);
     let mut cap_48 = Vec::<f32>::new();
     let mut pending_play = Vec::<f32>::new();
     let mut seen_cap = cap_rate;
     let mut seen_play = play_rate;
-    let mut frame_device = (play_rate / 100).max(1) as usize;
     let mut tone_phase = 0.0f32;
-    let mut drift = 0usize;
-    CONCEALED.store(0, Ordering::Relaxed);
-    LATE_DROPS.store(0, Ordering::Relaxed);
-    let mut quiet_run = 0u32;
-    let mut held = [0f32; FRAME];
-    let mut have_held = false;
-    let mut play_rms = 0.0f32;
-    let mut cancel = EchoCancel::speakerphone();
+    let mut duck = Duck::default();
+    let mut margin = Margin::new(&SHORT);
     let mut was_deaf = false;
-    let mut heard_tcp = tcp.load(Ordering::Relaxed);
 
     while !stop.load(Ordering::Relaxed) {
         if follow_rate(&cap_rates, &mut seen_cap) {
-            cap_pace = Pace::new(seen_cap, RATE);
+            cap_pace = Rate::new(seen_cap, RATE);
             cap_48.clear();
             if let Some(rx) = cap_rx.as_mut() {
-                discard(rx);
+                discard_consumer(rx);
             }
         }
         if follow_rate(&play_rates, &mut seen_play) {
-            play_pace = Pace::new(RATE, seen_play);
+            play_pace = Rate::new(RATE, seen_play);
             pending_play.clear();
-            frame_device = (seen_play / 100).max(1) as usize;
-        }
-        let path_tcp = tcp.load(Ordering::Relaxed);
-        if path_tcp != heard_tcp {
-            heard_tcp = path_tcp;
-            for mouth in speakers.values_mut() {
-                mouth.jitter.follow_path(path_tcp);
-            }
         }
         let deaf_now = deaf.load(Ordering::Relaxed);
         if deaf_now && !was_deaf {
             speakers.clear();
+            for (id, _) in shown.clone() {
+                tell(&speaking, &mut shown, id, false);
+            }
         }
         was_deaf = deaf_now;
-        if !deaf_now {
-            while let Some(packet) = pipe.try_recv() {
-                ingest(&mut speakers, packet, path_tcp);
+        while let Some((arrived, packet)) = pipe.try_recv() {
+            if !deaf_now {
+                speakers.push(arrived, &packet);
             }
-        } else {
-            while pipe.try_recv().is_some() {}
         }
         let who = me.load(Ordering::Relaxed);
-        let keyed = if ptt.load(Ordering::Relaxed) {
-            vkey.load(Ordering::Relaxed) || key_held()
-        } else {
-            true
-        };
-        if !may_send(
+        let push = ptt.load(Ordering::Relaxed);
+        let keyed = !push || vkey.load(Ordering::Relaxed) || key_held();
+        let open = may_send(
             live.load(Ordering::Relaxed),
             muted.load(Ordering::Relaxed),
             keyed,
-        ) {
-            tell(&speaking, &mut shown, who, false);
-        }
-        if encoder.is_some() {
+        );
+        if let Some(sender) = sender.as_mut() {
             let skipped = pull_capture(&mut cap_rx, &mut cap_pace, &mut cap_48, seen_cap);
-            seq = seq.wrapping_add(skipped_frames(skipped, seen_cap, RATE));
-            while cap_48.len() >= FRAME {
-                let mut frame = [0f32; FRAME];
-                frame.copy_from_slice(&cap_48[..FRAME]);
-                cap_48.drain(..FRAME);
-                shape_frame(&mut frame, denoise.load(Ordering::Relaxed), &mut tone);
-                if speakerphone.load(Ordering::Relaxed) {
-                    cancel.cancel(&mut frame);
-                } else {
-                    cancel.reset();
-                }
-                let gain = echo_gain(
-                    speakerphone.load(Ordering::Relaxed),
-                    frame_rms(&frame),
-                    play_rms,
-                );
-                if gain < 1.0 {
-                    for sample in frame.iter_mut() {
-                        *sample *= gain;
-                    }
-                }
-                remember_peak(&peak, &frame);
-                let sending = may_send(
-                    live.load(Ordering::Relaxed),
-                    muted.load(Ordering::Relaxed),
-                    keyed,
-                );
-                let talking = sending && mine.tick(&frame);
-                tell(&speaking, &mut shown, who, talking);
-                if sending {
-                    if talking && quiet_run >= SILENCE_HANG {
-                        seq = seq.wrapping_add(64);
-                        if have_held {
-                            if let Some(encoder) = encoder.as_mut() {
-                                send_frame(encoder, &pipe, seq, &held);
-                            }
-                            seq = seq.wrapping_add(1);
-                            have_held = false;
-                        }
-                    }
-                    if voice_due(talking, quiet_run) {
-                        if let Some(encoder) = encoder.as_mut() {
-                            send_frame(encoder, &pipe, seq, &frame);
-                        }
-                        seq = seq.wrapping_add(1);
-                        quiet_run = if talking {
-                            0
-                        } else {
-                            quiet_run.saturating_add(1)
-                        };
-                        have_held = false;
-                    } else {
-                        held = frame;
-                        have_held = true;
-                        quiet_run = quiet_run.saturating_add(1);
-                    }
-                } else {
-                    quiet_run = 0;
-                    have_held = false;
-                    seq = seq.wrapping_add(1);
-                }
-            }
-        }
-        if play_tx.is_some() {
-            let observed = play_need.load(Ordering::Relaxed);
-            let target = stage_target(frame_device, observed);
-            let filled = RING - play_tx.as_ref().map(|tx| tx.slots()).unwrap_or(RING);
-            let mut ready = filled + pending_play.len();
-            let mut made = 0;
-            while ready < target && made < 12 {
-                let mut mix = [0f32; FRAME];
-                let _heard = {
-                    let levels = levels.lock().unwrap().clone();
-                    mix_frame(
-                        &mut speakers,
-                        &mut mix,
-                        &speaking,
-                        &mut shown,
-                        &levels,
-                        &CONCEALED,
-                    )
+            sender.skip(at_48k(skipped, seen_cap));
+            let mut frames = cap_48.chunks_exact(FRAME);
+            for frame in frames.by_ref() {
+                let frame: &[f32; FRAME] = frame.try_into().expect("one frame");
+                let how = How {
+                    open,
+                    held: push,
+                    clean: denoise.load(Ordering::Relaxed),
+                    keep: duck.keep(speakerphone.load(Ordering::Relaxed), rms(frame)),
                 };
-                if deaf.load(Ordering::Relaxed) {
-                    mix.fill(0.0);
-                }
-                let testing = tone_left.load(Ordering::Relaxed) > 0;
-                if testing {
-                    let _ = tone_left.fetch_sub(1, Ordering::Relaxed);
+                let shown = sender.frame(frame, how, |packet| pipe.send(packet));
+                remember_peak(&peak_out, shown);
+            }
+            let rest = frames.remainder().len();
+            cap_48.drain(..cap_48.len() - rest);
+            tell(&speaking, &mut shown, who, open && sender.talking());
+        }
+        if let Some(tx) = play_tx.as_mut() {
+            let target = margin.staged(seen_play, play_need.load(Ordering::Relaxed));
+            let mut ready = RING - tx.slots() + pending_play.len();
+            while ready < target {
+                let mut mix = [0f32; FRAME];
+                let levels = levels.lock().unwrap().clone();
+                speakers.mix(Instant::now(), &levels, &mut mix, |id, on| {
+                    tell(&speaking, &mut shown, id, on)
+                });
+                if tone_left.load(Ordering::Relaxed) > 0 {
+                    tone_left.fetch_sub(1, Ordering::Relaxed);
                     add_tone(&mut mix, &mut tone_phase);
                 }
-                play_rms = frame_rms(&mix);
-                cancel.observe(&mix);
+                duck.played(rms(&mix));
                 let before = pending_play.len();
                 play_pace.convert(&mix, &mut pending_play);
                 ready += pending_play.len() - before;
-                made += 1;
             }
-            if let Some(tx) = play_tx.as_mut() {
-                if drift.saturating_add(made) >= 100 {
-                    let fill = RING - tx.slots();
-                    drift_nudge(
-                        fill,
-                        frame_device,
-                        frame_device.saturating_mul(4),
-                        &mut pending_play,
-                    );
-                    drift = 0;
-                } else {
-                    drift = drift.saturating_add(made);
-                }
-                let written = {
-                    let (done, _) = tx.push_partial_slice(&pending_play);
-                    done.len()
-                };
-                pending_play.drain(..written);
-            }
+            let (done, _) = tx.push_partial_slice(&pending_play);
+            let written = done.len();
+            pending_play.drain(..written);
         }
-        let late: u64 = speakers.values().map(|mouth| mouth.jitter.dropped()).sum();
-        LATE_DROPS.store(late, Ordering::Relaxed);
+        let (filled, late) = speakers.health();
+        CONCEALED.store(filled, Ordering::Relaxed);
+        LATE.store(late, Ordering::Relaxed);
         thread::sleep(Duration::from_millis(2));
     }
     let _ = cap_thread.join();
     let _ = play_thread.join();
 }
 
-struct Mouth {
-    jitter: Jitter,
-    decoder: Decoder,
-    meter: Meter,
-    losses: u32,
-}
-
-fn ingest(speakers: &mut HashMap<u32, Mouth>, packet: Vec<u8>, tcp: bool) {
-    let Ok(voice) = decode_voice(&packet) else {
-        return;
-    };
-    if voice.payload.len() > ryme_proto::MAX_VOICE_PAYLOAD {
-        return;
-    }
-    let mouth = match speakers.entry(voice.speaker) {
-        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            let Ok(decoder) = Decoder::new(RATE, Channels::Mono) else {
-                return;
-            };
-            entry.insert(Mouth {
-                jitter: if tcp { Jitter::tcp() } else { Jitter::new() },
-                decoder,
-                meter: Meter::default(),
-                losses: 0,
-            })
+/// A game that takes every core must not starve the call. Linux does not allow
+/// this without extra rights, and its sound server already keeps a longer queue.
+fn raise_priority() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
         }
-    };
-    mouth.jitter.push(voice.seq, voice.timestamp, voice.payload);
-}
-
-fn mix_frame(
-    speakers: &mut HashMap<u32, Mouth>,
-    mix: &mut [f32; FRAME],
-    speaking: &UnboundedSender<(u32, bool)>,
-    shown: &mut HashMap<u32, bool>,
-    levels: &HashMap<u32, Mix>,
-    concealed: &AtomicU64,
-) -> bool {
-    let ids: Vec<u32> = speakers.keys().copied().collect();
-    let mut heard = false;
-    let mut gone = Vec::new();
-    for id in ids {
-        let Some(mouth) = speakers.get_mut(&id) else {
-            continue;
-        };
-        let mut pcm = [0f32; FRAME];
-        match mouth.jitter.pull() {
-            Play::Wait => {
-                mouth.losses = mouth.losses.saturating_add(1);
-                tell(speaking, shown, id, false);
-                if mouth.losses > 30 {
-                    gone.push(id);
-                }
-            }
-            Play::Packet(packet) => {
-                mouth.losses = 0;
-                if mouth.decoder.decode_float(&packet, &mut pcm, false).is_ok() {
-                    tell(speaking, shown, id, mouth.meter.tick(&pcm));
-                    if blend(&mut pcm, levels.get(&id).copied()) {
-                        add(mix, &pcm);
-                        heard = true;
-                    }
-                }
-            }
-            Play::Loss => {
-                concealed.fetch_add(1, Ordering::Relaxed);
-                mouth.losses = mouth.losses.saturating_add(1);
-                let fec = mouth.jitter.upcoming().map(|packet| packet.to_vec());
-                if let Some(packet) = fec {
-                    let _ = mouth.decoder.decode_float(&packet, &mut pcm, true);
-                } else {
-                    let _ = mouth.decoder.decode_float(&[], &mut pcm, false);
-                }
-                if mouth.losses > 30 {
-                    gone.push(id);
-                } else if blend(&mut pcm, levels.get(&id).copied()) {
-                    add(mix, &pcm);
-                    heard = true;
-                }
-            }
+        const THREAD_PRIORITY_HIGHEST: i32 = 2;
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
         }
-    }
-    for id in gone {
-        speakers.remove(&id);
-        tell(speaking, shown, id, false);
-    }
-    for sample in mix.iter_mut() {
-        *sample = soft(*sample);
-    }
-    heard
-}
-
-fn add(mix: &mut [f32], pcm: &[f32]) {
-    for (slot, sample) in mix.iter_mut().zip(pcm) {
-        *slot += sample;
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
     }
 }
 
-/// A speaker tone reached the microphone when the tone window is clearly
-/// above the quiet window and above the digital floor.
-pub fn heard_speakers(noise_rms: f32, tone_rms: f32) -> bool {
-    tone_rms > 0.01 && tone_rms > noise_rms * 2.0
+/// How much sound to keep ready for the device: what it takes at once, and a
+/// margin for this thread waking up late. The margin starts small and grows
+/// only on a machine that ran short.
+struct Margin<'a> {
+    short: &'a AtomicU32,
+    seen: u32,
+    ms: u32,
 }
 
-/// Headset leaves the mic alone. Speakerphone lowers it while playback is
-/// loud, and leaves a louder voice mostly in place.
-pub fn echo_gain(speakerphone: bool, mic: f32, playback: f32) -> f32 {
-    if !speakerphone || playback < 0.02 {
-        return 1.0;
-    }
-    if mic > playback * 1.5 {
-        return 0.85;
-    }
-    let ratio = (mic / playback).clamp(0.0, 1.0);
-    0.12 + 0.88 * ratio
-}
-
-/// Subtracts a short speaker echo from the microphone. A headset does not use it.
-struct EchoCancel {
-    hist: Vec<f32>,
-    weights: Vec<f32>,
-    at: usize,
-}
-
-impl EchoCancel {
-    fn speakerphone() -> Self {
-        Self::new(640)
-    }
-
-    fn new(taps: usize) -> Self {
-        let taps = taps.max(1);
+impl<'a> Margin<'a> {
+    fn new(short: &'a AtomicU32) -> Self {
         Self {
-            hist: vec![0.0; taps],
-            weights: vec![0.0; taps],
-            at: 0,
+            seen: short.load(Ordering::Relaxed),
+            short,
+            ms: 8,
         }
     }
 
-    fn reset(&mut self) {
-        self.weights.fill(0.0);
-    }
-
-    fn observe(&mut self, playback: &[f32]) {
-        for &sample in playback {
-            self.hist[self.at] = sample;
-            self.at += 1;
-            if self.at == self.hist.len() {
-                self.at = 0;
-            }
+    fn staged(&mut self, rate: u32, need: u32) -> usize {
+        let short = self.short.load(Ordering::Relaxed);
+        if short != self.seen {
+            self.seen = short;
+            self.ms = (self.ms + 4).min(40);
         }
+        let need = if need == 0 { rate / 100 } else { need };
+        (need + rate * self.ms / 1000) as usize
+    }
+}
+
+/// Speakerphone. The microphone hears the speakers, so it is turned down while
+/// they are loud. A headset does not use it.
+#[derive(Default)]
+struct Duck {
+    playing: f32,
+}
+
+impl Duck {
+    fn played(&mut self, level: f32) {
+        // Sound leaves the device, crosses the room and comes back a little
+        // later than it was mixed.
+        self.playing = level.max(self.playing * 0.93);
     }
 
-    fn cancel(&mut self, mic: &mut [f32]) {
-        let taps = self.hist.len();
-        for sample in mic.iter_mut() {
-            let mut hat = 0.0f32;
-            let mut power = 1.0e-4f32;
-            let mut index = self.at;
-            for tap in 0..taps {
-                let x = self.hist[index];
-                hat += self.weights[tap] * x;
-                power += x * x;
-                index += 1;
-                if index == taps {
-                    index = 0;
-                }
-            }
-            let err = (*sample - hat).clamp(-1.5, 1.5);
-            let step = err / power;
-            index = self.at;
-            for tap in 0..taps {
-                let x = self.hist[index];
-                self.weights[tap] += step * x;
-                index += 1;
-                if index == taps {
-                    index = 0;
-                }
-            }
-            *sample = err;
+    fn keep(&self, speakerphone: bool, mic: f32) -> f32 {
+        if !speakerphone || self.playing < 0.01 {
+            return 1.0;
         }
-        for weight in &mut self.weights {
-            *weight *= 0.999;
-        }
+        // Talking over somebody has to win against them.
+        let over = mic / self.playing;
+        ((over - 0.25) / 0.5).clamp(0.05, 1.0)
     }
 }
-
-fn frame_rms(frame: &[f32]) -> f32 {
-    if frame.is_empty() {
-        return 0.0;
-    }
-    let sum: f32 = frame.iter().map(|sample| sample * sample).sum();
-    (sum / frame.len() as f32).sqrt()
-}
-
-/// Quiet speech stays within 6 dB of an open gate. The old square curve
-/// settled near −18 dB on a soft syllable and ate the consonant.
-fn soften_target(rms: f32, floor: f32) -> f32 {
-    let thresh = (floor * 2.8).max(0.0015);
-    if rms < thresh {
-        let ratio = (rms / thresh).clamp(0.0, 1.0);
-        0.50 + 0.50 * ratio
-    } else {
-        1.0
-    }
-}
-
-/// Unity through ordinary levels. Peaks bend toward full scale and keep a little headroom.
-fn soft(sample: f32) -> f32 {
-    let level = sample.abs();
-    if level <= 0.85 {
-        return sample;
-    }
-    let extra = level - 0.85;
-    sample.signum() * (0.85 + extra / (1.0 + extra * 8.0) * 0.12)
-}
-
-struct Tone {
-    prev_x: f32,
-    prev_y: f32,
-    floor: f32,
-    gate: f32,
-}
-
-impl Tone {
-    fn new() -> Self {
-        Self {
-            prev_x: 0.0,
-            prev_y: 0.0,
-            floor: 0.008,
-            gate: 1.0,
-        }
-    }
-}
-
-/// High-pass, then an optional downward expander, then a soft peak.
-/// The expander is what Soften noise does. It does not add a look-ahead.
-fn shape_frame(frame: &mut [f32], soften: bool, tone: &mut Tone) {
-    const POLE: f32 = 0.986;
-    for sample in frame.iter_mut() {
-        let x = *sample;
-        let y = POLE * (tone.prev_y + x - tone.prev_x);
-        tone.prev_x = x;
-        tone.prev_y = y;
-        *sample = y;
-    }
-    let mut energy = 0.0f32;
-    for sample in frame.iter() {
-        energy += sample * sample;
-    }
-    let rms = (energy / frame.len().max(1) as f32).sqrt();
-    if soften {
-        // Follow the quiet parts only. A held voice must not become the new floor
-        // and then duck itself.
-        if rms <= tone.floor {
-            tone.floor = tone.floor * 0.80 + rms * 0.20;
-        } else if rms < tone.floor * 2.0 {
-            tone.floor = tone.floor * 0.99 + rms * 0.01;
-        }
-        tone.gate += (soften_target(rms, tone.floor) - tone.gate) * 0.45;
-    } else {
-        tone.gate += (1.0 - tone.gate) * 0.45;
-    }
-    if (tone.gate - 1.0).abs() > 0.001 {
-        for sample in frame.iter_mut() {
-            *sample *= tone.gate;
-        }
-    }
-    for sample in frame.iter_mut() {
-        *sample = soft(*sample * MIC_GAIN);
-    }
-}
-
-fn blend(pcm: &mut [f32], level: Option<Mix>) -> bool {
-    let level = level.unwrap_or(Mix {
-        gain: 1.0,
-        quiet: false,
-    });
-    if level.quiet || level.gain <= 0.001 {
-        return false;
-    }
-    if (level.gain - 1.0).abs() > 0.001 {
-        for sample in pcm.iter_mut() {
-            *sample *= level.gain;
-        }
-    }
-    true
-}
-
-const SILENCE_HANG: u32 = 20;
 
 static CONCEALED: AtomicU64 = AtomicU64::new(0);
-static LATE_DROPS: AtomicU64 = AtomicU64::new(0);
+static LATE: AtomicU64 = AtomicU64::new(0);
+/// Times the speakers wanted sound that was not ready.
+static SHORT: AtomicU32 = AtomicU32::new(0);
 
-/// Concealed frames, frames skipped to stay live, and microphone blocks the
-/// capture ring could not take.
+#[cfg(test)]
+pub fn shorts() -> u32 {
+    SHORT.load(Ordering::Relaxed)
+}
+
+/// Gaps filled in, packets too late to play, and microphone blocks the capture
+/// ring could not take.
 pub fn health_line() -> String {
     format!(
         "{} concealed · {} late · {} mic drops",
         CONCEALED.load(Ordering::Relaxed),
-        LATE_DROPS.load(Ordering::Relaxed),
+        LATE.load(Ordering::Relaxed),
         capture_overrun_total()
     )
-}
-
-/// Speech is sent, and a short tail after it. A long quiet stretch is not.
-fn voice_due(talking: bool, quiet_frames: u32) -> bool {
-    talking || quiet_frames < SILENCE_HANG
-}
-
-fn send_frame(encoder: &mut Encoder, pipe: &VoicePipe, seq: u32, frame: &[f32]) {
-    let mut packet = [0u8; 400];
-    let Ok(n) = encoder.encode_float(frame, &mut packet) else {
-        return;
-    };
-    let Ok(body) = encode_voice(&VoicePacket {
-        speaker: 0,
-        seq,
-        timestamp: seq.wrapping_mul(FRAME as u32),
-        flags: 0,
-        payload: packet[..n].to_vec(),
-    }) else {
-        return;
-    };
-    pipe.send(body);
 }
 
 fn tell(
@@ -1011,71 +653,6 @@ fn tell(
     let _ = speaking.send((id, on));
 }
 
-#[derive(Default)]
-struct Meter {
-    hang: u8,
-    on: bool,
-}
-
-impl Meter {
-    fn tick(&mut self, frame: &[f32]) -> bool {
-        let mut energy = 0.0f32;
-        for sample in frame {
-            energy += sample * sample;
-        }
-        let rms = (energy / frame.len().max(1) as f32).sqrt();
-        if rms > SPEECH {
-            self.hang = 30;
-            self.on = true;
-        } else if self.hang > 0 {
-            self.hang -= 1;
-            self.on = true;
-        } else {
-            self.on = false;
-        }
-        self.on
-    }
-}
-
-struct Pace {
-    from: u32,
-    to: u32,
-    pos: f64,
-    held: Vec<f32>,
-}
-
-impl Pace {
-    fn new(from: u32, to: u32) -> Self {
-        Self {
-            from: from.max(1),
-            to: to.max(1),
-            pos: 0.0,
-            held: Vec::new(),
-        }
-    }
-
-    fn convert(&mut self, input: &[f32], output: &mut Vec<f32>) {
-        if self.from == self.to {
-            output.extend_from_slice(input);
-            return;
-        }
-        self.held.extend_from_slice(input);
-        let step = self.from as f64 / self.to as f64;
-        while self.pos + 1.0 < self.held.len() as f64 {
-            let index = self.pos.floor() as usize;
-            let frac = (self.pos - index as f64) as f32;
-            let sample = self.held[index] + (self.held[index + 1] - self.held[index]) * frac;
-            output.push(sample);
-            self.pos += step;
-        }
-        let drop = self.pos.floor() as usize;
-        if drop > 0 && drop <= self.held.len() {
-            self.held.drain(..drop);
-            self.pos -= drop as f64;
-        }
-    }
-}
-
 fn device_label(name: &str) -> String {
     let name = name.trim();
     if name.is_empty() || name.contains(['\n', '\r']) {
@@ -1085,10 +662,7 @@ fn device_label(name: &str) -> String {
     }
 }
 
-fn remember_peak(peak: &AtomicU32, frame: &[f32]) {
-    let loud = frame
-        .iter()
-        .fold(0.0f32, |loud, sample| loud.max(sample.abs()));
+fn remember_peak(peak: &AtomicU32, loud: f32) {
     peak.store((loud * 100.0).clamp(0.0, 100.0) as u32, Ordering::Relaxed);
 }
 
@@ -1110,7 +684,7 @@ fn preview_loop(
     applied_out: Arc<Mutex<String>>,
     fail_in: Arc<AtomicBool>,
     fail_out: Arc<AtomicBool>,
-    peak: Arc<AtomicU32>,
+    peak_out: Arc<AtomicU32>,
     tone_left: Arc<AtomicU32>,
 ) {
     let cap_rates = Arc::new(AtomicU32::new(0));
@@ -1137,8 +711,8 @@ fn preview_loop(
     let (play_rate, play_tx, _, play_thread) = wait_device(playback, deadline);
     let mut cap_rx = Some(cap_rx);
     let mut play_tx = Some(play_tx);
-    let mut cap_pace = Pace::new(cap_rate, RATE);
-    let mut play_pace = Pace::new(RATE, play_rate);
+    let mut cap_pace = Rate::new(cap_rate, RATE);
+    let mut play_pace = Rate::new(RATE, play_rate);
     let mut seen_cap = cap_rate;
     let mut seen_play = play_rate;
     let mut cap_48 = Vec::<f32>::new();
@@ -1146,14 +720,14 @@ fn preview_loop(
     let mut phase = 0.0f32;
     while !stop.load(Ordering::Relaxed) {
         if follow_rate(&cap_rates, &mut seen_cap) {
-            cap_pace = Pace::new(seen_cap, RATE);
+            cap_pace = Rate::new(seen_cap, RATE);
             cap_48.clear();
             if let Some(rx) = cap_rx.as_mut() {
-                discard(rx);
+                discard_consumer(rx);
             }
         }
         if follow_rate(&play_rates, &mut seen_play) {
-            play_pace = Pace::new(RATE, seen_play);
+            play_pace = Rate::new(RATE, seen_play);
             pending.clear();
         }
         pull_capture(&mut cap_rx, &mut cap_pace, &mut cap_48, seen_cap);
@@ -1161,7 +735,7 @@ fn preview_loop(
             let mut frame = [0f32; FRAME];
             frame.copy_from_slice(&cap_48[..FRAME]);
             cap_48.drain(..FRAME);
-            remember_peak(&peak, &frame);
+            remember_peak(&peak_out, peak(&frame));
         }
         if play_tx.is_some() && tone_left.load(Ordering::Relaxed) > 0 {
             let _ = tone_left.fetch_sub(1, Ordering::Relaxed);
@@ -1332,6 +906,7 @@ fn playback_thread(
     let mut announced = false;
     let mut channels = 1usize;
     let mut pending: Option<PcmBlock> = None;
+    let mut fed = false;
     while !stop.load(Ordering::Relaxed) {
         let switching = reset.swap(false, Ordering::Relaxed);
         let chosen = name.lock().unwrap().clone();
@@ -1373,6 +948,17 @@ fn playback_thread(
             continue;
         };
         if pending.is_none() {
+            // The device still has sound to play, so there is time to wait for
+            // the rest of this block. Filling it with silence now is a click.
+            if consumer.slots() < FRAME && alsa::queued(handle) > (FRAME / 2) as i64 {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let enough = consumer.slots() >= FRAME;
+            if fed && !enough {
+                SHORT.fetch_add(1, Ordering::Relaxed);
+            }
+            fed = enough;
             pending = Some(take_playback(&mut consumer, channels));
         }
         let wrote = {
@@ -1451,6 +1037,7 @@ mod alsa {
         pub fn snd_pcm_recover(pcm: *mut c_void, err: c_int, silent: c_int) -> c_int;
         pub fn snd_pcm_readi(pcm: *mut c_void, buffer: *mut c_void, size: c_ulong) -> c_long;
         pub fn snd_pcm_writei(pcm: *mut c_void, buffer: *const c_void, size: c_ulong) -> c_long;
+        fn snd_pcm_delay(pcm: *mut c_void, frames: *mut c_long) -> c_int;
         pub fn snd_pcm_wait(pcm: *mut c_void, timeout: c_int) -> c_int;
         fn snd_pcm_hw_params_malloc(ptr: *mut *mut c_void) -> c_int;
         fn snd_pcm_hw_params_free(ptr: *mut c_void);
@@ -1565,6 +1152,15 @@ mod alsa {
         })
     }
 
+    /// Samples the device has not played yet.
+    pub fn queued(pcm: *mut c_void) -> i64 {
+        let mut frames: c_long = 0;
+        if unsafe { snd_pcm_delay(pcm, &mut frames) } < 0 {
+            return 0;
+        }
+        frames as i64
+    }
+
     /// EAGAIN and EINTR mean the device has nothing ready. Closing the call
     /// checks the stop flag on that pause instead of waiting out a blocking read.
     pub fn again(result: c_long) -> bool {
@@ -1672,7 +1268,7 @@ fn capture_thread(
                 break;
             }
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -1710,7 +1306,12 @@ fn playback_thread(
                 discard_consumer(rx);
             }
             let broken = Arc::new(AtomicBool::new(false));
-            match build_output(&chosen, shared.clone(), broken.clone(), play_need.clone()) {
+            match build_output(
+                &chosen,
+                shared.clone(),
+                broken.clone(),
+                play_need.clone(),
+            ) {
                 Some((stream, rate)) => {
                     current = Some(HeldOutput {
                         _stream: stream,
@@ -1730,7 +1331,12 @@ fn playback_thread(
                     if let Some(opened) = fallback {
                         let broken = Arc::new(AtomicBool::new(false));
                         if let Some((stream, rate)) =
-                            build_output(&opened, shared.clone(), broken.clone(), play_need.clone())
+                            build_output(
+                                &opened,
+                                shared.clone(),
+                                broken.clone(),
+                                play_need.clone(),
+                            )
                         {
                             current = Some(HeldOutput {
                                 _stream: stream,
@@ -1867,6 +1473,7 @@ fn open_output(
         consumer: Some(consumer),
         slot: shared,
     };
+    let mut fed = false;
     device
         .build_output_stream_raw(
             config,
@@ -1877,6 +1484,11 @@ fn open_output(
                     play_need.store(frames as u32, Ordering::Relaxed);
                 }
                 if let Some(consumer) = held.consumer.as_mut() {
+                    let enough = consumer.slots() >= frames;
+                    if fed && !enough {
+                        SHORT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    fed = enough;
                     fill_captured(data, channels, consumer);
                 }
             },
@@ -2017,15 +1629,6 @@ fn prefer_output(
             .map(|range| range.with_sample_rate(rate));
     }
     playback_converts(host_format(fallback.sample_format())).then_some(fallback)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn push_captured_vec(into: &mut Vec<f32>, data: &cpal::Data, channels: usize) {
-    let (mut producer, mut consumer) = RingBuffer::<f32>::new(data.len().max(64) * 2);
-    push_captured(&mut producer, data, channels);
-    while let Ok(sample) = consumer.pop() {
-        into.push(sample);
-    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2292,38 +1895,15 @@ fn classify_pcm(wrote: i64) -> PcmWrite {
     }
 }
 
-/// Samples to stage: the callback's demand, plus one frame of margin.
-fn stage_target(frame: usize, observed: u32) -> usize {
-    let frame = frame.max(1);
-    if observed == 0 {
-        frame * 2
-    } else {
-        observed as usize + frame
-    }
-}
-
-/// Device samples to discard so capture keeps about 40 ms of the newest audio.
+/// Device samples to discard so capture keeps the newest 200 ms. After a shorter
+/// hiccup everything is sent, and listeners catch up without losing a word.
 fn capture_skip(available: usize, rate: u32) -> usize {
-    let keep = (rate as usize / 25).max(FRAME);
+    let keep = (rate as usize / 5).max(FRAME);
     available.saturating_sub(keep)
 }
 
-fn skipped_frames(skipped: usize, from: u32, to: u32) -> u32 {
-    let at_out = (skipped as u64).saturating_mul(u64::from(to)) / u64::from(from.max(1));
-    (at_out / FRAME as u64) as u32
-}
-
-/// Drop one sample when the device is behind, or repeat one when it is ahead.
-fn drift_nudge(fill: usize, low: usize, high: usize, pending: &mut Vec<f32>) {
-    if pending.is_empty() {
-        return;
-    }
-    if fill > high {
-        pending.remove(0);
-    } else if fill < low {
-        let sample = pending[0];
-        pending.insert(0, sample);
-    }
+fn at_48k(samples: usize, rate: u32) -> u32 {
+    (samples as u64 * u64::from(RATE) / u64::from(rate.max(1))) as u32
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2339,19 +1919,9 @@ enum PcmFormat {
     Other,
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn playback_converts(format: PcmFormat) -> bool {
     !matches!(format, PcmFormat::Other)
-}
-
-fn pick_format(fallback: PcmFormat, available: &[PcmFormat]) -> Option<PcmFormat> {
-    if playback_converts(fallback) {
-        Some(fallback)
-    } else {
-        available
-            .iter()
-            .copied()
-            .find(|format| playback_converts(*format))
-    }
 }
 
 fn follow_rate(slot: &AtomicU32, seen: &mut u32) -> bool {
@@ -2361,10 +1931,6 @@ fn follow_rate(slot: &AtomicU32, seen: &mut u32) -> bool {
     }
     *seen = rate;
     true
-}
-
-fn discard(rx: &mut Consumer<f32>) {
-    discard_consumer(rx);
 }
 
 fn discard_consumer(rx: &mut Consumer<f32>) {
@@ -2401,7 +1967,7 @@ fn keep_opened(name: &Mutex<String>, failed: &str, opened: &str) {
 
 fn pull_capture(
     rx: &mut Option<Consumer<f32>>,
-    pace: &mut Pace,
+    pace: &mut Rate,
     into: &mut Vec<f32>,
     rate: u32,
 ) -> usize {
@@ -2949,10 +2515,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn soften_keeps_a_quiet_syllable_audible() {
-        let gain = soften_target(0.008, 0.008);
-        assert!(gain >= 0.5, "gain {gain}");
-        assert_eq!(soften_target(0.025, 0.008), 1.0);
+    fn the_margin_grows_only_on_a_machine_that_runs_short() {
+        let short = AtomicU32::new(0);
+        let mut margin = Margin::new(&short);
+        assert_eq!(margin.staged(48_000, 0), 480 + 384);
+        assert_eq!(margin.staged(48_000, 2_048), 2_048 + 384);
+        for _ in 0..50 {
+            short.fetch_add(1, Ordering::Relaxed);
+            margin.staged(48_000, 480);
+        }
+        assert_eq!(margin.staged(48_000, 480), 480 + 1_920);
+    }
+
+    #[test]
+    fn a_short_hiccup_loses_no_captured_sound() {
+        assert_eq!(capture_skip(9_600, 48_000), 0);
+        assert_eq!(capture_skip(16_384, 48_000), 16_384 - 9_600);
+        assert_eq!(at_48k(4_410, 44_100), 4_800);
+    }
+
+    #[test]
+    fn a_headset_ignores_the_speakers_and_a_speakerphone_ducks_them() {
+        let mut duck = Duck::default();
+        assert_eq!(duck.keep(true, 0.01), 1.0);
+        duck.played(0.1);
+        assert_eq!(duck.keep(false, 0.01), 1.0);
+        assert!(duck.keep(true, 0.02) < 0.1, "their voice coming back");
+        assert_eq!(duck.keep(true, 0.1), 1.0, "talking over them");
+        // The echo is still in the room for a moment after the speakers stop.
+        duck.played(0.0);
+        assert!(duck.keep(true, 0.02) < 0.1);
+        for _ in 0..60 {
+            duck.played(0.0);
+        }
+        assert_eq!(duck.keep(true, 0.02), 1.0);
     }
 
     #[test]
@@ -2980,40 +2576,9 @@ mod tests {
     }
 
     #[test]
-    fn staging_covers_the_callback_and_capture_keeps_recent_audio() {
-        assert_eq!(stage_target(480, 0), 960);
-        assert_eq!(stage_target(480, 2048), 2048 + 480);
-        assert_eq!(capture_skip(16_384, 48_000), 16_384 - (48_000 / 25));
-        assert_eq!(skipped_frames(4800, 48_000, 48_000), 10);
-        assert_eq!(skipped_frames(9600, 96_000, 48_000), 10);
-    }
-
-    #[test]
-    fn drift_drops_when_full_and_repeats_when_empty() {
-        let mut pending = vec![1.0, 2.0];
-        drift_nudge(100, 10, 40, &mut pending);
-        assert_eq!(pending, vec![2.0]);
-        let mut pending = vec![3.0];
-        drift_nudge(0, 10, 40, &mut pending);
-        assert_eq!(pending, vec![3.0, 3.0]);
-    }
-
-    #[test]
-    fn ordinary_levels_stay_near_unity_and_peaks_stay_under_full_scale() {
-        assert!((soft(0.2) - 0.2).abs() < 0.0001);
-        let peak = soft(2.0);
-        assert!(peak < 1.0);
-        assert!(peak > 0.85);
-    }
-
-    #[test]
     fn an_unsupported_playback_format_is_not_treated_as_open() {
         assert!(playback_converts(PcmFormat::U16));
-        assert_eq!(
-            pick_format(PcmFormat::Other, &[PcmFormat::U16, PcmFormat::F32]),
-            Some(PcmFormat::U16)
-        );
-        assert_eq!(pick_format(PcmFormat::Other, &[PcmFormat::Other]), None);
+        assert!(!playback_converts(PcmFormat::Other));
     }
 
     #[test]
@@ -3062,174 +2627,12 @@ mod tests {
     }
 
     #[test]
-    fn a_short_echo_is_cancelled_and_a_voice_remains() {
-        let mut cancel = EchoCancel::new(128);
-        let delay = 24;
-        let mut line = std::collections::VecDeque::from(vec![0.0f32; delay]);
-        let mut early = 0.0f32;
-        let mut late = 0.0f32;
-        let mut voice = 0.0f32;
-        for frame in 0..120 {
-            let mut play = [0.0f32; 64];
-            for (index, sample) in play.iter_mut().enumerate() {
-                let n = frame * 64 + index;
-                *sample = (n as f32 * 0.31).sin() * 0.35;
-            }
-            let mut mic = [0.0f32; 64];
-            for index in 0..64 {
-                line.push_back(play[index]);
-                mic[index] = line.pop_front().unwrap_or(0.0) * 0.8;
-            }
-            cancel.observe(&play);
-            if frame == 3 {
-                early = frame_rms(&mic);
-            }
-            if frame == 110 {
-                mic[8] += 0.6;
-            }
-            cancel.cancel(&mut mic);
-            if frame == 100 {
-                late = frame_rms(&mic);
-            }
-            if frame == 110 {
-                voice = mic[8].abs();
-            }
-        }
-        assert!(early > 0.1, "early {early}");
-        assert!(
-            late < early * 0.35,
-            "early {early} late {late} voice {voice}"
-        );
-        assert!(voice > 0.25);
-    }
-
-    #[test]
-    fn a_speaker_tone_has_to_rise_above_the_room() {
-        assert!(!heard_speakers(0.001, 0.001));
-        assert!(!heard_speakers(0.02, 0.03));
-        assert!(heard_speakers(0.005, 0.04));
-    }
-
-    #[test]
-    fn a_headset_ignores_the_speakers_and_a_speakerphone_ducks_them() {
-        assert_eq!(echo_gain(false, 0.01, 0.2), 1.0);
-        assert_eq!(echo_gain(true, 0.01, 0.01), 1.0);
-        assert!(echo_gain(true, 0.01, 0.2) < 0.3);
-        assert!(echo_gain(true, 0.4, 0.2) > 0.8);
-    }
-
-    #[test]
-    fn silence_after_the_tail_is_not_sent() {
-        assert!(voice_due(true, 100));
-        assert!(voice_due(false, 0));
-        assert!(voice_due(false, 19));
-        assert!(!voice_due(false, 20));
-    }
-
-    #[test]
     fn a_muted_or_unkeyed_mic_sends_nothing() {
         assert!(!may_send(false, false, true), "not in the room yet");
         assert!(!may_send(false, true, false), "startup before the room");
         assert!(!may_send(true, true, true), "muted");
         assert!(!may_send(true, false, false), "push-to-talk is up");
         assert!(may_send(true, false, true));
-    }
-
-    #[test]
-    fn soften_pulls_room_noise_down_and_leaves_a_voice() {
-        let mut tone = Tone::new();
-        let mut noise = [0f32; FRAME];
-        for (index, sample) in noise.iter_mut().enumerate() {
-            *sample = (index as f32 * 0.37).sin() * 0.0015;
-        }
-        shape_frame(&mut noise, true, &mut tone);
-        let noise_rms = rms(&noise);
-        let mut voice = [0f32; FRAME];
-        for (index, sample) in voice.iter_mut().enumerate() {
-            *sample = (index as f32 * 0.15).sin() * 0.2;
-        }
-        for _ in 0..8 {
-            shape_frame(&mut voice.clone(), true, &mut tone);
-        }
-        shape_frame(&mut voice, true, &mut tone);
-        let voice_rms = rms(&voice);
-        assert!(
-            noise_rms < 0.02,
-            "noise should be softened, rms {noise_rms}"
-        );
-        assert!(
-            voice_rms > noise_rms * 4.0,
-            "voice {voice_rms} should stay well above the noise {noise_rms}"
-        );
-    }
-
-    #[test]
-    fn a_held_voice_does_not_become_the_noise_floor() {
-        let mut tone = Tone::new();
-        let mut frame = [0f32; FRAME];
-        for (index, sample) in frame.iter_mut().enumerate() {
-            *sample = (index as f32 * 0.13).sin() * 0.12;
-        }
-        for _ in 0..400 {
-            let mut pass = frame;
-            shape_frame(&mut pass, true, &mut tone);
-        }
-        shape_frame(&mut frame, true, &mut tone);
-        let voice = rms(&frame);
-        assert!(
-            voice > 0.05,
-            "a held voice was ducked to {voice} (floor {})",
-            tone.floor
-        );
-    }
-
-    #[test]
-    fn a_hot_mic_is_rounded_instead_of_squared_off() {
-        let mut tone = Tone::new();
-        let mut frame = [0f32; FRAME];
-        for (index, sample) in frame.iter_mut().enumerate() {
-            *sample = (index as f32 * 0.2).sin() * 0.9;
-        }
-        shape_frame(&mut frame, false, &mut tone);
-        let peak = frame
-            .iter()
-            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-        assert!(peak < 0.95, "peak {peak}");
-        assert!(peak > 0.4, "peak {peak}");
-    }
-
-    fn rms(frame: &[f32]) -> f32 {
-        let energy: f32 = frame.iter().map(|sample| sample * sample).sum();
-        (energy / frame.len() as f32).sqrt()
-    }
-
-    #[test]
-    fn quiet_room_stays_dark_and_speech_lights_the_ring() {
-        let mut meter = Meter::default();
-        assert!(!meter.tick(&[0.004; FRAME]));
-        assert!(meter.tick(&[0.05; FRAME]));
-        assert!(meter.tick(&[0.0; FRAME]));
-    }
-
-    #[test]
-    fn a_ten_ms_frame_roundtrips_through_opus() {
-        let mut encoder = Encoder::new(RATE, Channels::Mono, Application::Voip).unwrap();
-        encoder.set_bitrate(Bitrate::Bits(64_000)).unwrap();
-        let mut pcm = [0f32; FRAME];
-        for (index, sample) in pcm.iter_mut().enumerate() {
-            *sample = (index as f32 * 0.07).sin() * 0.2;
-        }
-        let mut packet = [0u8; 400];
-        let size = encoder.encode_float(&pcm, &mut packet).unwrap();
-        assert!(size > 0 && size <= 400);
-        let mut decoder = Decoder::new(RATE, Channels::Mono).unwrap();
-        let mut out = [0f32; FRAME];
-        let decoded = decoder
-            .decode_float(&packet[..size], &mut out, false)
-            .unwrap();
-        assert_eq!(decoded, FRAME);
-        let energy: f32 = out.iter().map(|sample| sample * sample).sum();
-        assert!(energy > 0.1, "energy {energy}");
     }
 
     #[cfg(target_os = "linux")]

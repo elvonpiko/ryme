@@ -25,7 +25,8 @@ The invite pins the server and carries a separate admission token. `--new-invite
 ## Known limits
 
 - Push-to-talk is one letter, V unless you choose another. Windows can see that key in other applications. macOS and a focused Linux window see it while Ryme is focused. Linux also reads the keyboard device when the session allows it. Wayland often does not. If the key cannot be read, push-to-talk stays closed.
-- Soften noise is a quiet-part expander. It is not a neural denoiser.
+- Soften noise removes fans, keyboards and hiss with RNNoise, a small neural network that runs on your computer.
+- The client and the server have to be the same version. A mismatch is refused when joining, and says so.
 - Phones and tablets are not supported.
 - Headset unplug, sleep and wake, and upgrading a running app need a machine. Automated tests cover admission, a muted microphone, and a slow receiver.
 

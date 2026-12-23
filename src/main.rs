@@ -2,12 +2,16 @@
 
 slint::include_modules!();
 
+mod dsp;
 mod ear;
 mod intent;
-mod jitter;
 mod live;
 mod local;
+mod mic;
+mod playout;
 mod update;
+#[cfg(test)]
+mod voice_test;
 
 mod card_shape;
 mod place;

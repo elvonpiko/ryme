@@ -300,19 +300,8 @@ pub fn client_config(fingerprint: [u8; 32]) -> Result<quinn::ClientConfig, Serve
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
         .map_err(|err| ServerError::Message(err.to_string()))?;
     let mut client = quinn::ClientConfig::new(Arc::new(quic));
-    client.transport_config(Arc::new(datagram_transport()));
+    client.transport_config(Arc::new(crate::transport::quic()));
     Ok(client)
-}
-
-pub fn datagram_transport() -> quinn::TransportConfig {
-    let mut transport = quinn::TransportConfig::default();
-    transport.datagram_receive_buffer_size(Some(1024 * 1024));
-    // Mute, a left channel, and a missing microphone send no voice. A keepalive
-    // inside the idle window is what keeps that session connected. A process
-    // that died without a close still leaves the lobby, but only for this long.
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(4)));
-    transport.max_idle_timeout(Some(std::time::Duration::from_secs(15).try_into().unwrap()));
-    transport
 }
 
 #[cfg(test)]

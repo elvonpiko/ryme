@@ -195,6 +195,7 @@ enum Ask {
     Switch(String),
 }
 
+#[derive(Clone)]
 pub struct Shutdown {
     slot: Arc<Mutex<Slot>>,
 }

@@ -14,6 +14,84 @@ use x11rb::protocol::xproto::Rectangle;
 
 use crate::card_shape::{outline_px, CARD_H, CARD_W};
 
+/// Keep a plain X11 session at 1× unless the user already set a scale or DPI.
+/// Call this before the first window exists.
+pub fn pin_unscaled_x11() {
+    if !should_pin_scale(
+        std::env::var_os("SLINT_SCALE_FACTOR").is_some(),
+        std::env::var_os("WINIT_X11_SCALE_FACTOR").is_some(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        std::env::var_os("DISPLAY").is_some(),
+        explicit_dpi(),
+    ) {
+        return;
+    }
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+}
+
+fn should_pin_scale(
+    slint_scale: bool,
+    winit_scale: bool,
+    wayland: bool,
+    display: bool,
+    explicit_dpi: bool,
+) -> bool {
+    display && !wayland && !slint_scale && !winit_scale && !explicit_dpi
+}
+
+fn explicit_dpi() -> bool {
+    if xft_dpi_set() {
+        return true;
+    }
+    xsettings_present()
+}
+
+fn xft_dpi_set() -> bool {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    let Ok((conn, screen)) = x11rb::connect(None) else {
+        return false;
+    };
+    let Some(root) = conn.setup().roots.get(screen).map(|screen| screen.root) else {
+        return false;
+    };
+    let Ok(cookie) = conn.get_property(
+        false,
+        root,
+        AtomEnum::RESOURCE_MANAGER,
+        AtomEnum::STRING,
+        0,
+        u32::MAX,
+    ) else {
+        return false;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&reply.value);
+    text.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("Xft.dpi:") || line.starts_with("Xft.dpi\t") || line.starts_with("Xft.dpi ")
+    })
+}
+
+fn xsettings_present() -> bool {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let Ok((conn, screen)) = x11rb::connect(None) else {
+        return false;
+    };
+    let name = format!("_XSETTINGS_S{screen}");
+    let Ok(cookie) = conn.intern_atom(false, name.as_bytes()) else {
+        return false;
+    };
+    let Ok(atom) = cookie.reply() else {
+        return false;
+    };
+    conn.get_selection_owner(atom.atom)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .is_some_and(|reply| reply.owner != 0)
+}
+
 pub fn install(ui: &crate::MainWindow) {
     polish(ui);
     for delay in [80_u64, 250, 700, 1400] {
@@ -188,4 +266,23 @@ fn scan_polygon(poly: &[(f32, f32)], width: i32, height: i32) -> Vec<Rectangle> 
         }
     }
     rects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_pin_scale;
+
+    #[test]
+    fn plain_x11_without_dpi_stays_at_one() {
+        assert!(should_pin_scale(false, false, false, true, false));
+    }
+
+    #[test]
+    fn explicit_scale_or_dpi_is_left_alone() {
+        assert!(!should_pin_scale(true, false, false, true, false));
+        assert!(!should_pin_scale(false, true, false, true, false));
+        assert!(!should_pin_scale(false, false, false, true, true));
+        assert!(!should_pin_scale(false, false, true, true, false));
+        assert!(!should_pin_scale(false, false, false, false, false));
+    }
 }

@@ -76,7 +76,11 @@ impl ksni::Tray for LinuxTray {
     }
 }
 
-fn quit() {
+pub fn shutdown() -> Option<crate::live::Shutdown> {
+    STOP.lock().unwrap().clone()
+}
+
+pub fn quit() {
     let stop = STOP.lock().unwrap().take();
     if let Some(stop) = stop {
         if stop.hang_up() {
@@ -90,6 +94,14 @@ fn quit() {
 /// has no status notifier, so the caller can fall back to another tray.
 pub fn install(shutdown: crate::live::Shutdown) -> Result<(), crate::live::Shutdown> {
     *STOP.lock().unwrap() = Some(shutdown);
+    // i3bar shows XEmbed icons. A StatusNotifier watcher can still be running
+    // from a login helper, and that icon never appears on the i3 bar.
+    if crate::x11_tray::available() {
+        match crate::x11_tray::install() {
+            Ok(()) => return Ok(()),
+            Err(err) => eprintln!("ryme: XEmbed tray failed ({err})"),
+        }
+    }
     match LinuxTray.spawn() {
         Ok(handle) => {
             Box::leak(Box::new(handle));

@@ -17,6 +17,8 @@ mod single;
 mod linux_tray;
 #[cfg(target_os = "linux")]
 mod x11_frame;
+#[cfg(target_os = "linux")]
+mod x11_tray;
 
 #[cfg(windows)]
 mod win_frame;
@@ -30,6 +32,11 @@ fn main() -> Result<(), slint::PlatformError> {
         rt.block_on(run_probe(&invite));
         return Ok(());
     }
+    // i3 and other plain X11 sessions often leave Xft.dpi unset. Winit then
+    // guesses 1.5 from a laptop panel, and the card comes out larger than the
+    // rest of the desktop. An explicit DPI or scale is left alone.
+    #[cfg(target_os = "linux")]
+    x11_frame::pin_unscaled_x11();
     if let Some(url) = std::env::args().find(|arg| arg.starts_with("ryme://")) {
         local::stage_invite(&url);
     }

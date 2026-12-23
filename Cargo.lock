@@ -4533,6 +4533,7 @@ dependencies = [
  "cpal",
  "ksni",
  "magnum-opus",
+ "png",
  "raw-window-handle",
  "rtrb",
  "ryme-proto",

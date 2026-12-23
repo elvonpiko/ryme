@@ -25,3 +25,17 @@ jobs:
       # machine. This job covers the client logic, including a muted mic.
       - name: test the client
         run: cargo test -p ryme --locked
+
+  # Windows and macOS talk to the sound card through other code than Linux.
+  desktop:
+    name: client ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: test everything
+        run: cargo test --workspace --locked

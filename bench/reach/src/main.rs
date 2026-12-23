@@ -56,9 +56,9 @@ async fn main() {
             let packet = encode_voice(&VoicePacket {
                 speaker: 0,
                 seq,
-                timestamp: seq.wrapping_mul(480),
+                timestamp: seq.wrapping_mul(960),
                 flags: 0,
-                payload: vec![0; 80],
+                payload: vec![0; 120],
             })
             .expect("voice");
             marked.lock().unwrap().insert(seq, Instant::now());
@@ -75,7 +75,7 @@ async fn main() {
     let mut got = std::collections::HashSet::new();
     let listen_until = Instant::now() + Duration::from_secs(seconds + 2);
     while Instant::now() < listen_until {
-        while let Some(packet) = listener.voice.try_recv() {
+        while let Some((_, packet)) = listener.voice.try_recv() {
             let Ok(voice) = decode_voice(&packet) else {
                 continue;
             };

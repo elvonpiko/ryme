@@ -2,8 +2,8 @@
 # Same measurement as the numbers on ryme.chat.
 #
 # Run this on the Pi, against the container address, never the public tunnel.
-# The server only forwards. Each speaker sends an 80-byte voice packet every
-# 10 milliseconds for 12 seconds. CPU is (utime + stime of every thread) divided
+# The server only forwards. Each speaker sends a 120-byte voice packet every
+# 20 milliseconds for 12 seconds. CPU is (utime + stime of every thread) divided
 # by the measured wall time of that run. Memory is VmRSS. docker stats
 # reports 0 for this container.
 #

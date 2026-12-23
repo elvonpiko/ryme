@@ -1,5 +1,5 @@
-//! Speakers for the Pi measurement. Eighty payload bytes, one packet every
-//! 10 ms, the same shape as the numbers on ryme.chat. A card is required by
+//! Speakers for the Pi measurement. 120 payload bytes, one packet every 20 ms,
+//! which is what the client sends while somebody talks. A card is required by
 //! the current hello; it is not sent anywhere except this process.
 use std::time::Duration;
 
@@ -43,16 +43,16 @@ async fn main() {
         let packet = encode_voice(&VoicePacket {
             speaker: 0,
             seq,
-            timestamp: seq.wrapping_mul(480),
+            timestamp: seq.wrapping_mul(960),
             flags: 0,
-            payload: vec![0; 80],
+            payload: vec![0; 120],
         })
         .expect("voice");
         for person in &room {
             person.voice.send(packet.clone());
         }
         seq = seq.wrapping_add(1);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     eprintln!("frames {seq}");
     for person in &room {

@@ -20,6 +20,7 @@ enum Kind {
     WindowsSetup,
     Replace,
     Deb,
+    Pacman,
     Disk,
 }
 
@@ -237,6 +238,7 @@ fn install(ready: &Ready) -> Result<(), String> {
         Kind::WindowsSetup => install_setup(&ready.path),
         Kind::Replace => install_replace(&ready.path),
         Kind::Deb => install_deb(&ready.path),
+        Kind::Pacman => install_pacman(&ready.path),
         Kind::Disk => install_disk(&ready.path),
     }
 }
@@ -364,9 +366,18 @@ fn app_bundle(exe: &Path) -> Option<PathBuf> {
 }
 
 fn install_deb(path: &Path) -> Result<(), String> {
+    install_system(path, "dpkg", &["-i"])
+}
+
+fn install_pacman(path: &Path) -> Result<(), String> {
+    install_system(path, "pacman", &["-U", "--noconfirm"])
+}
+
+fn install_system(path: &Path, program: &str, args: &[&str]) -> Result<(), String> {
     let relaunch = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ryme"));
     let status = std::process::Command::new("pkexec")
-        .args(["dpkg", "-i"])
+        .arg(program)
+        .args(args)
         .arg(path)
         .status()
         .map_err(|_| "could not start the installer".to_string())?;
@@ -389,6 +400,9 @@ fn asset() -> Option<(&'static str, Kind)> {
         if can_replace_exe() {
             return Some(("ryme-x86_64-unknown-linux-gnu", Kind::Replace));
         }
+        if arch_linux() {
+            return Some(("ryme-x86_64.pkg.tar.zst", Kind::Pacman));
+        }
         return Some(("ryme-amd64.deb", Kind::Deb));
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -402,6 +416,27 @@ fn asset() -> Option<(&'static str, Kind)> {
         all(target_os = "macos", target_arch = "x86_64"),
     )))]
     return None;
+}
+
+#[cfg(target_os = "linux")]
+fn arch_linux() -> bool {
+    fs::read_to_string("/etc/os-release")
+        .ok()
+        .is_some_and(|text| arch_like_release(&text))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn arch_like_release(text: &str) -> bool {
+    let mut id = "";
+    let mut like = "";
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("ID=") {
+            id = value.trim().trim_matches('"');
+        } else if let Some(value) = line.strip_prefix("ID_LIKE=") {
+            like = value.trim().trim_matches('"');
+        }
+    }
+    id == "arch" || like.split_whitespace().any(|part| part == "arch")
 }
 
 #[cfg(target_os = "linux")]
@@ -516,7 +551,7 @@ impl Ready {
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed, app_bundle, decode_hex, is_newer, save_limited, sum_for};
+    use super::{allowed, app_bundle, arch_like_release, decode_hex, is_newer, save_limited, sum_for};
     use std::io::Cursor;
     use std::path::Path;
 
@@ -533,6 +568,15 @@ mod tests {
         let sums = "abc  ryme-amd64.deb\ndef  Ryme-Setup-x64.exe\n";
         assert_eq!(sum_for(sums, "Ryme-Setup-x64.exe"), Some("def"));
         assert_eq!(sum_for(sums, "missing"), None);
+    }
+
+    #[test]
+    fn arch_and_arch_like_releases_use_pacman() {
+        assert!(arch_like_release("ID=arch\n"));
+        assert!(arch_like_release("ID=manjaro\nID_LIKE=arch\n"));
+        assert!(arch_like_release("ID=\"endeavouros\"\nID_LIKE=\"arch\"\n"));
+        assert!(!arch_like_release("ID=ubuntu\nID_LIKE=debian\n"));
+        assert!(!arch_like_release("ID=debian\n"));
     }
 
     #[test]

@@ -47,7 +47,7 @@ curl -fsSL https://ryme.chat/install | bash
 
 ## Clients
 
-The [latest release](https://github.com/elvonpiko/ryme/releases/latest) has a Windows setup, a Mac disk image, and a Linux package. ryme.chat offers the one for this computer.
+The [latest release](https://github.com/elvonpiko/ryme/releases/latest) has a Windows setup, a Mac disk image, a Debian package, and an Arch package. ryme.chat offers the one for this computer.
 
 ## Contributing
 

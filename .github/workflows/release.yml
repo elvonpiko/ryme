@@ -137,6 +137,18 @@ jobs:
         with:
           name: ryme-amd64.deb
           path: ryme-amd64.deb
+      - name: Arch package
+        if: runner.os == 'Linux'
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          docker run --rm -v "$PWD:/src" -w /src archlinux:base-devel \
+            bash -lc 'useradd -m builder && chown -R builder /src && runuser -u builder -- packaging/arch/build-pkg.sh "$0" "$1" "$2" "$3"' \
+            "$ver" "target/${{ matrix.target }}/release/ryme" packaging/icon/ryme-256.png ryme-x86_64.pkg.tar.zst
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: ryme-x86_64.pkg.tar.zst
+          path: ryme-x86_64.pkg.tar.zst
       - name: macOS disk image
         if: runner.os == 'macOS'
         run: |
@@ -238,4 +250,4 @@ jobs:
           gh release create "${{ github.ref_name }}" dist/* \
             --repo "${{ github.repository }}" \
             --title "${{ github.ref_name }}" \
-            --notes "Windows setup, Mac disk images, and a Linux package. Server builds for Linux and the Raspberry Pi."
+            --notes "Windows setup, Mac disk images, a Debian package, and an Arch package. Server builds for Linux and the Raspberry Pi."

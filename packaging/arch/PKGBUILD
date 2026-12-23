@@ -1,0 +1,39 @@
+# Maintainer: Ryme <elvonpiko@gmail.com>
+# Binary package of the published Linux client. packaging/arch/build-pkg.sh
+# stages the files this recipe installs and sets pkgver from the release.
+
+pkgname=ryme
+pkgver=0.1.46
+pkgrel=1
+pkgdesc='A quiet room for voices.'
+arch=('x86_64')
+url='https://ryme.chat'
+license=('MIT')
+depends=(
+  'alsa-lib'
+  'fontconfig'
+  'gcc-libs'
+  'glibc'
+  'hicolor-icon-theme'
+  'libglvnd'
+  'libx11'
+  'libxcursor'
+  'libxi'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'libxrender'
+  'wayland'
+)
+optdepends=(
+  'polkit: in-app updates of a system install'
+)
+install=ryme.install
+options=('!strip' '!debug')
+
+package() {
+  install -Dm755 "$startdir/ryme" "$pkgdir/usr/bin/ryme"
+  install -Dm644 "$startdir/ryme.desktop" "$pkgdir/usr/share/applications/ryme.desktop"
+  install -Dm644 "$startdir/ryme-48.png" "$pkgdir/usr/share/icons/hicolor/48x48/apps/ryme.png"
+  install -Dm644 "$startdir/ryme-256.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/ryme.png"
+  install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

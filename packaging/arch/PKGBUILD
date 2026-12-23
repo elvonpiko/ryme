@@ -3,7 +3,7 @@
 # stages the files this recipe installs and sets pkgver from the release.
 
 pkgname=ryme
-pkgver=0.1.46
+pkgver=0.1.47
 pkgrel=1
 pkgdesc='A quiet room for voices.'
 arch=('x86_64')

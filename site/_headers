@@ -1,0 +1,34 @@
+/*
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=0, must-revalidate
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Content-Type-Options: nosniff
+
+/docs.css
+  ! Cache-Control
+  Cache-Control: public, max-age=14400, must-revalidate
+
+/icon.svg
+  ! Cache-Control
+  Cache-Control: public, max-age=14400, must-revalidate
+
+/og.png
+  ! Cache-Control
+  Cache-Control: public, max-age=14400, must-revalidate
+
+/robots.txt
+  ! Cache-Control
+  Cache-Control: public, max-age=14400, must-revalidate
+
+/fonts/*.ttf
+  ! Cache-Control
+  Cache-Control: public, max-age=14400, must-revalidate
+
+/install
+  Content-Type: application/x-install-instructions
+
+/compose.yaml
+  Content-Type: text/yaml; charset=utf-8
+
+/compose.playit.yaml
+  Content-Type: text/yaml; charset=utf-8

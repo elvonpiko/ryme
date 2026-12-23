@@ -1,0 +1,92 @@
+#!/bin/sh
+# Installs the published ryme-server binary. It does not start a server.
+set -eu
+
+repo="elvonpiko/ryme"
+
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "This installer is for Linux, including Raspberry Pi OS." >&2
+  exit 1
+fi
+
+case "$(uname -m)" in
+  x86_64) target="x86_64-unknown-linux-gnu" ;;
+  aarch64) target="aarch64-unknown-linux-gnu" ;;
+  armv7l) target="armv7-unknown-linux-gnueabihf" ;;
+  *)
+    echo "This installer supports x86_64, aarch64, and armv7." >&2
+    exit 1
+    ;;
+esac
+
+if [ "$(id -u)" = "0" ]; then
+  dest_dir="/usr/local/bin"
+else
+  dest_dir="${HOME}/.local/bin"
+  mkdir -p "$dest_dir"
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+release=$(curl -fsSL "https://api.github.com/repos/${repo}/releases/latest" || true)
+tag=$(printf '%s\n' "$release" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
+if [ -z "$tag" ]; then
+  echo "Could not download the latest Ryme release." >&2
+  echo "https://ryme.chat/docs/server" >&2
+  exit 1
+fi
+
+base="https://github.com/${repo}/releases/download/${tag}"
+name="ryme-server-${target}"
+curl -fsSL "${base}/${name}" -o "${tmp}/ryme-server"
+curl -fsSL "${base}/SHA256SUMS" -o "${tmp}/SHA256SUMS"
+curl -fsSL "${base}/SHA256SUMS.sig" -o "${tmp}/SHA256SUMS.sig"
+if ! command -v openssl >/dev/null 2>&1; then
+  echo "openssl is not installed, so the signature was not checked." >&2
+  exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 is not installed, so the signature was not checked." >&2
+  exit 1
+fi
+# Same Ed25519 key as crates/ryme-server/src/sums.rs UPDATE_PUBLIC.
+cat > "${tmp}/update.pem" << 'EOF'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAQozXUMzWu8MFSlEv35gNfnTS78cdP6K+PyPh4zmj/yI=
+-----END PUBLIC KEY-----
+EOF
+python3 - "${tmp}/SHA256SUMS.sig" "${tmp}/SHA256SUMS.sig.bin" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text().strip()
+if len(text) != 128 or any(c not in "0123456789abcdefABCDEF" for c in text):
+    sys.exit(1)
+pathlib.Path(sys.argv[2]).write_bytes(bytes.fromhex(text))
+PY
+if ! openssl pkeyutl -verify -pubin -inkey "${tmp}/update.pem" -rawin \
+  -in "${tmp}/SHA256SUMS" -sigfile "${tmp}/SHA256SUMS.sig.bin" >/dev/null 2>&1
+then
+  echo "The release signature did not match. Nothing was installed." >&2
+  exit 1
+fi
+
+expected=$(awk -v file="$name" '$2 == file { print $1 }' "${tmp}/SHA256SUMS")
+if [ -z "$expected" ]; then
+  echo "This release has no checksum for ${name}." >&2
+  exit 1
+fi
+if ! command -v sha256sum >/dev/null 2>&1; then
+  echo "sha256sum is not installed, so the build was not trusted." >&2
+  exit 1
+fi
+actual=$(sha256sum "${tmp}/ryme-server" | awk '{ print $1 }')
+if [ "$actual" != "$expected" ]; then
+  echo "Checksum did not match. Nothing was installed." >&2
+  exit 1
+fi
+
+install -m 0755 "${tmp}/ryme-server" "${dest_dir}/ryme-server"
+echo "Installed ${dest_dir}/ryme-server"
+echo "This did not start a server."
+echo "Set RYME_PUBLIC to the public IP, or a domain that points here, then run ${dest_dir}/ryme-server"
+echo "https://ryme.chat/docs/server"

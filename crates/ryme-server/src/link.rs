@@ -461,7 +461,20 @@ pub async fn connect_room(
                     Err(err) => {
                         return match tcp.await {
                             Ok(Ok(stream)) => {
-                                finish_tcp(stream, name, card, parsed.pass, resume, room).await
+                                let live =
+                                    finish_tcp(stream, name, card, parsed.pass, resume, room)
+                                        .await?;
+                                // The voice path was not proved. Keep trying it.
+                                tokio::spawn(pursue_quic(
+                                    addr,
+                                    parsed.fingerprint,
+                                    name.to_string(),
+                                    card,
+                                    parsed.pass,
+                                    None,
+                                    live.link.clone(),
+                                ));
+                                Ok(live)
                             }
                             _ => Err(err),
                         };
@@ -1358,16 +1371,22 @@ async fn prove_media(
         _ => return Err(LinkError::Unreachable),
     }
     let packet = ryme_proto::encode_probe(nonce);
-    conn.send_datagram(bytes::Bytes::from(packet))
-        .map_err(|_| LinkError::Unreachable)?;
+    // One lost probe, or one lost answer, must not leave the call on TCP.
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut again = Instant::now();
     while Instant::now() < deadline {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let Ok(Ok(got)) = tokio::time::timeout(left, conn.read_datagram()).await else {
-            return Err(LinkError::Timeout);
-        };
-        if ryme_proto::decode_probe(&got) == Some(nonce) {
-            return Ok(());
+        if Instant::now() >= again {
+            conn.send_datagram(bytes::Bytes::from(packet.clone()))
+                .map_err(|_| LinkError::Unreachable)?;
+            again = Instant::now() + Duration::from_millis(200);
+        }
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .min(again.saturating_duration_since(Instant::now()));
+        if let Ok(Ok(got)) = tokio::time::timeout(left, conn.read_datagram()).await {
+            if ryme_proto::decode_probe(&got) == Some(nonce) {
+                return Ok(());
+            }
         }
     }
     Err(LinkError::Timeout)

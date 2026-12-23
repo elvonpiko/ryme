@@ -77,7 +77,10 @@ impl Cushion {
         }
         self.seen.push_back((at, trip));
         while self.seen.len() > HISTORY
-            || self.seen.front().is_some_and(|(then, _)| at - then > STALE_MS)
+            || self
+                .seen
+                .front()
+                .is_some_and(|(then, _)| at - then > STALE_MS)
         {
             self.seen.pop_front();
         }
@@ -185,7 +188,11 @@ impl Playout {
         // Speech from just before the talker was noticed is sent late on
         // purpose. It says nothing about the network.
         if packet.flags & VOICE_EARLY == 0 {
-            self.cushion.note(arrived, arrived - at as f64 / 48.0, if seq > newest { seq - newest - 1 } else { -1 });
+            self.cushion.note(
+                arrived,
+                arrived - at as f64 / 48.0,
+                if seq > newest { seq - newest - 1 } else { -1 },
+            );
         }
         if seq < self.next {
             self.late += 1;
@@ -201,7 +208,15 @@ impl Playout {
             },
         );
         while self.waiting.len() > QUEUE {
-            self.waiting.pop_first();
+            // The speakers stopped asking, as when a device is switched. What
+            // is dropped is gone, so playback carries on from what is left.
+            if let Some((seq, gone)) = self.waiting.pop_first() {
+                if seq >= self.next {
+                    self.next = seq + 1;
+                    self.end = gone.at + PACKET as i64;
+                    self.filled = 0;
+                }
+            }
         }
     }
 

@@ -98,14 +98,21 @@ impl Server {
                 incoming = self.endpoint.accept() => {
                     let Some(incoming) = incoming else { break };
                     let peer = incoming.remote_address();
+                    // An address that has not answered yet may be forged. Ask it
+                    // to prove itself before it takes one of the places.
+                    if !incoming.remote_address_validated() {
+                        let _ = incoming.retry();
+                        continue;
+                    }
                     if !session::claim_connection() {
                         tracing::info!(%peer, "connection refused, server is full");
                         continue;
                     }
                     let world = Arc::clone(&self.world);
                     tokio::spawn(async move {
-                        let result = incoming.await;
-                        let Ok(conn) = result else {
+                        let result =
+                            tokio::time::timeout(std::time::Duration::from_secs(5), incoming).await;
+                        let Ok(Ok(conn)) = result else {
                             session::release_connection();
                             tracing::info!(%peer, "handshake rejected");
                             return;

@@ -459,6 +459,7 @@ fn run(
     let mut duck = Duck::default();
     let mut margin = Margin::new(&SHORT);
     let mut was_deaf = false;
+    let mut captured = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
         if follow_rate(&cap_rates, &mut seen_cap) {
@@ -496,6 +497,16 @@ fn run(
         if let Some(sender) = sender.as_mut() {
             let skipped = pull_capture(&mut cap_rx, &mut cap_pace, &mut cap_48, seen_cap);
             sender.skip(at_48k(skipped, seen_cap));
+            // The microphone was away, so no samples arrived and the clock
+            // stood still. Listeners would hear everything after it as late.
+            let away = captured.elapsed();
+            if away > Duration::from_millis(100) {
+                let behind = (away.as_secs_f64() * f64::from(RATE)) as u32;
+                sender.skip(behind.saturating_sub(cap_48.len() as u32));
+                captured = Instant::now();
+            } else if !cap_48.is_empty() || skipped > 0 {
+                captured = Instant::now();
+            }
             let mut frames = cap_48.chunks_exact(FRAME);
             for frame in frames.by_ref() {
                 let frame: &[f32; FRAME] = frame.try_into().expect("one frame");
@@ -835,8 +846,16 @@ fn capture_thread(
         let switching = reset.swap(false, Ordering::Relaxed);
         let chosen = name.lock().unwrap().clone();
         if pcm.is_none() || (switching && chosen != opened_name) {
-            match alsa::open(true, &chosen) {
-                Some(fresh) => {
+            let opened = alsa::open(true, &chosen)
+                .map(|fresh| (fresh, chosen.clone()))
+                .or_else(|| {
+                    (chosen != "default")
+                        .then(|| alsa::open(true, "default"))
+                        .flatten()
+                        .map(|fresh| (fresh, "default".to_string()))
+                });
+            match opened {
+                Some((fresh, used)) => {
                     if let Some(old) = pcm.take() {
                         unsafe { alsa::snd_pcm_close(old.pcm) };
                     }
@@ -844,8 +863,8 @@ fn capture_thread(
                     buf.resize(FRAME * channels, 0);
                     let rate = fresh.rate;
                     pcm = Some(fresh);
-                    opened_name = chosen.clone();
-                    *applied.lock().unwrap() = chosen;
+                    opened_name = used.clone();
+                    *applied.lock().unwrap() = used;
                     rate_out.store(rate, Ordering::Relaxed);
                     if !announced {
                         let _ = ready.send((true, rate));
@@ -912,8 +931,16 @@ fn playback_thread(
         let chosen = name.lock().unwrap().clone();
         if pcm.is_none() || (switching && chosen != opened_name) {
             pending = None;
-            match alsa::open(false, &chosen) {
-                Some(fresh) => {
+            let opened = alsa::open(false, &chosen)
+                .map(|fresh| (fresh, chosen.clone()))
+                .or_else(|| {
+                    (chosen != "default")
+                        .then(|| alsa::open(false, "default"))
+                        .flatten()
+                        .map(|fresh| (fresh, "default".to_string()))
+                });
+            match opened {
+                Some((fresh, used)) => {
                     if let Some(old) = pcm.take() {
                         unsafe { alsa::snd_pcm_close(old.pcm) };
                     }
@@ -922,8 +949,8 @@ fn playback_thread(
                     play_need.store(fresh.period, Ordering::Relaxed);
                     discard_consumer(&mut consumer);
                     pcm = Some(fresh);
-                    opened_name = chosen.clone();
-                    *applied.lock().unwrap() = chosen;
+                    opened_name = used.clone();
+                    *applied.lock().unwrap() = used;
                     rate_out.store(rate, Ordering::Relaxed);
                     if !announced {
                         let _ = ready.send((true, rate));
@@ -1222,15 +1249,25 @@ fn capture_thread(
             || (switching && current.as_ref().is_some_and(|held| held.name != chosen));
         if rebuild {
             let broken = Arc::new(AtomicBool::new(false));
-            match build_input(&chosen, broken.clone()) {
-                Some((stream, rate, incoming)) => {
+            // A microphone that was unplugged is not there to open. The default
+            // one is used until it comes back.
+            let opened = build_input(&chosen, broken.clone())
+                .map(|built| (built, chosen.clone()))
+                .or_else(|| {
+                    (chosen != "default")
+                        .then(|| build_input("default", broken.clone()))
+                        .flatten()
+                        .map(|built| (built, "default".to_string()))
+                });
+            match opened {
+                Some(((stream, rate, incoming), used)) => {
                     current = Some(HeldInput {
                         _stream: stream,
                         incoming,
                         broken,
-                        name: chosen.clone(),
+                        name: used.clone(),
                     });
-                    *applied.lock().unwrap() = chosen;
+                    *applied.lock().unwrap() = used;
                     rate_out.store(rate, Ordering::Relaxed);
                     if !announced {
                         let _ = ready.send((true, rate));
@@ -1306,19 +1343,31 @@ fn playback_thread(
                 discard_consumer(rx);
             }
             let broken = Arc::new(AtomicBool::new(false));
-            match build_output(
-                &chosen,
-                shared.clone(),
-                broken.clone(),
-                play_need.clone(),
-            ) {
-                Some((stream, rate)) => {
+            // Speakers that were unplugged are not there to open. The default
+            // ones are used until they come back.
+            let opened = build_output(&chosen, shared.clone(), broken.clone(), play_need.clone())
+                .map(|built| (built, chosen.clone()))
+                .or_else(|| {
+                    (chosen != "default")
+                        .then(|| {
+                            build_output(
+                                "default",
+                                shared.clone(),
+                                broken.clone(),
+                                play_need.clone(),
+                            )
+                        })
+                        .flatten()
+                        .map(|built| (built, "default".to_string()))
+                });
+            match opened {
+                Some(((stream, rate), used)) => {
                     current = Some(HeldOutput {
                         _stream: stream,
                         broken,
-                        name: chosen.clone(),
+                        name: used.clone(),
                     });
-                    *applied.lock().unwrap() = chosen;
+                    *applied.lock().unwrap() = used;
                     rate_out.store(rate, Ordering::Relaxed);
                     if !announced {
                         let _ = ready.send((true, rate));
@@ -1331,12 +1380,7 @@ fn playback_thread(
                     if let Some(opened) = fallback {
                         let broken = Arc::new(AtomicBool::new(false));
                         if let Some((stream, rate)) =
-                            build_output(
-                                &opened,
-                                shared.clone(),
-                                broken.clone(),
-                                play_need.clone(),
-                            )
+                            build_output(&opened, shared.clone(), broken.clone(), play_need.clone())
                         {
                             current = Some(HeldOutput {
                                 _stream: stream,
@@ -1391,7 +1435,15 @@ fn build_input(name: &str, broken: Arc<AtomicBool>) -> Option<(cpal::Stream, u32
                 }
                 push_captured(&mut producer, data, channels);
             },
-            move |_| broken.store(true, Ordering::Relaxed),
+            move |err| {
+                // A glitch is reported while the stream keeps running.
+                if !matches!(
+                    err.kind(),
+                    cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
+                ) {
+                    broken.store(true, Ordering::Relaxed);
+                }
+            },
             None,
         )
         .ok()?;
@@ -1492,7 +1544,14 @@ fn open_output(
                     fill_captured(data, channels, consumer);
                 }
             },
-            move |_| broken.store(true, Ordering::Relaxed),
+            move |err| {
+                if !matches!(
+                    err.kind(),
+                    cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
+                ) {
+                    broken.store(true, Ordering::Relaxed);
+                }
+            },
             None,
         )
         .ok()

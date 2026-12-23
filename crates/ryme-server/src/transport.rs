@@ -52,6 +52,11 @@ impl ControllerFactory for Steady {
 pub fn quic() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(Steady));
+    // A call uses one stream. The defaults let one connection open hundreds and
+    // hold megabytes for each before it has even said hello.
+    transport.max_concurrent_bidi_streams(1u32.into());
+    transport.max_concurrent_uni_streams(0u32.into());
+    transport.stream_receive_window(quinn::VarInt::from_u32(128 * 1024));
     transport.datagram_receive_buffer_size(Some(256 * 1024));
     transport.datagram_send_buffer_size(DATAGRAM_QUEUE);
     // A lost first packet is tried again after three of these. The default

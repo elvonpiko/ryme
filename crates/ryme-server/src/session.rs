@@ -21,7 +21,9 @@ use crate::queue::{self, FairReceiver, FairSender};
 /// hold that burst. A frame that does not fit is dropped; it does not end the call.
 const CONTROL_QUEUE: usize = 256;
 const VOICE_PER_SPEAKER: usize = 8;
-const VOICE_PER_LISTENER: usize = 32;
+// One packet per speaker in a full room is too few when the writer is late.
+// The age limit still drops anything older than 100 ms.
+const VOICE_PER_LISTENER: usize = 256;
 const MAX_CONNECTIONS: usize = 64;
 const CONTROL_PER_SECOND: u32 = 30;
 // A TCP read can deliver a backlog in one go. The outbound queue keeps the
@@ -476,7 +478,10 @@ where
             _ = fail_rx.changed() => break,
             _ = close_rx.recv() => break,
             _ = tokio::time::sleep_until(admitted), if user_id.is_none() => break,
-            read = read_some(&mut read, &mut tmp) => {
+            // A client pings every second. One that has gone quiet, as a laptop
+            // that slept, would otherwise stay in the room.
+            read = tokio::time::timeout(WRITE_WAIT, read_some(&mut read, &mut tmp)) => {
+                let Ok(read) = read else { break };
                 match read {
                     Ok(n) if n > 0 => {
                         buf.extend_from_slice(&tmp[..n]);

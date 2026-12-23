@@ -94,6 +94,12 @@ impl Mic {
     /// peak after processing, which is what the meter shows.
     pub fn frame(&mut self, input: &Pcm, how: How, mut send: impl FnMut(Vec<u8>)) -> f32 {
         let mut pcm = *input;
+        // One sample that is not a number would stay in the filter for good.
+        for sample in &mut pcm {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+        }
         self.high.run(&mut pcm);
         // The detector is the same network that removes the room, so it runs
         // either way. It works in 16-bit units.
@@ -103,7 +109,11 @@ impl Mic {
         if how.clean {
             pcm = clean.map(|sample| sample / 32_768.0);
         }
-        ramp(&mut pcm, std::mem::replace(&mut self.kept, how.keep), how.keep);
+        ramp(
+            &mut pcm,
+            std::mem::replace(&mut self.kept, how.keep),
+            how.keep,
+        );
         let level = rms(&pcm);
         let noticed = self.notice.tick(speech, level);
         self.level
@@ -170,7 +180,16 @@ impl Mic {
                 let start = self.clock.wrapping_sub(FRAME as u32);
                 self.packet(&first, &pcm, start, VOICE_LAST, send);
             }
-            None => self.packet(&pcm, &silent, self.clock, VOICE_LAST, send),
+            None => {
+                // The last packet ended on the boundary. Fade out from where it
+                // stopped, so the end is not a click.
+                let mut tail = silent;
+                let from = pcm[FRAME - 1];
+                for (n, sample) in tail[..FRAME / 2].iter_mut().enumerate() {
+                    *sample = from * (1.0 - n as f32 / (FRAME / 2) as f32);
+                }
+                self.packet(&tail, &silent, self.clock, VOICE_LAST, send);
+            }
         }
     }
 

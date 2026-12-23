@@ -61,7 +61,11 @@ pub fn speech(seconds: f64, pitch: f64) -> Vec<f32> {
         };
         let noise = dice.roll() * 2.0 - 1.0;
         let consonant = inside < 0.25;
-        let source = if !on || consonant { 0.0 } else { pulse * 8.0 + noise * 0.02 };
+        let source = if !on || consonant {
+            0.0
+        } else {
+            pulse * 8.0 + noise * 0.02
+        };
         let mut sum = 0.0;
         for (k, state) in state.iter_mut().enumerate() {
             let formant = from[k] + (to[k] - from[k]) * inside;
@@ -74,7 +78,11 @@ pub fn speech(seconds: f64, pitch: f64) -> Vec<f32> {
         let high = noise - hiss;
         hiss = noise;
         let swell = (inside * std::f64::consts::PI).sin();
-        let s = if on && consonant { high * 0.03 * (inside * 4.0 * std::f64::consts::PI).sin() } else { 0.0 };
+        let s = if on && consonant {
+            high * 0.03 * (inside * 4.0 * std::f64::consts::PI).sin()
+        } else {
+            0.0
+        };
         out.push((sum * (0.4 + 0.6 * swell) + s) as f32);
     }
     let level = rms(&out);
@@ -129,6 +137,45 @@ fn vowels(pcm: &[f32]) -> f32 {
     levels[levels.len() * 4 / 5]
 }
 
+#[test]
+fn a_speaker_is_heard_again_after_the_output_was_away() {
+    // The talk key is held, so the talker never pauses and nothing resets playback.
+    let held = How { held: true, ..OPEN };
+    let packets = sent(&speech(19.2, 140.0), |_| held);
+    let begin = Instant::now();
+    let mut playout = Playout::new(begin).unwrap();
+    let mut next = 0usize;
+    let play = |playout: &mut Playout, next: &mut usize, until: u64, from: u64| {
+        let mut loud = 0.0f32;
+        for n in from..until {
+            let now = begin + Duration::from_millis(n * 10);
+            while *next < packets.len() && packets[*next].0 as u64 <= n {
+                playout.push(now, decode_voice(&packets[*next].1).unwrap());
+                *next += 1;
+            }
+            let mut out = [0.0; FRAME];
+            playout.pull(now, &mut out);
+            if n + 20 > until {
+                loud = loud.max(rms(&out));
+            }
+        }
+        loud
+    };
+    // Two packets make 20 ms, and the sender counts frames of 10 ms.
+    let before = play(&mut playout, &mut next, 150, 0);
+    // The speakers ask for nothing for three seconds, and the talker does not pause.
+    for n in 150..450u64 {
+        let now = begin + Duration::from_millis(n * 10);
+        while next < packets.len() && packets[next].0 as u64 <= n {
+            playout.push(now, decode_voice(&packets[next].1).unwrap());
+            next += 1;
+        }
+    }
+    let after = play(&mut playout, &mut next, 600, 450);
+    assert!(before > 0.02, "nothing was heard before: {before}");
+    assert!(after > before * 0.3, "{before} became {after}");
+}
+
 // The sending side.
 
 #[test]
@@ -158,8 +205,14 @@ fn each_phrase_says_where_it_ends_and_what_was_sent_late() {
         .iter()
         .map(|(_, packet)| decode_voice(packet).unwrap())
         .collect();
-    assert_eq!(voices.iter().filter(|v| v.flags & VOICE_LAST != 0).count(), 5);
-    assert_eq!(voices.iter().filter(|v| v.flags & VOICE_EARLY != 0).count(), 5);
+    assert_eq!(
+        voices.iter().filter(|v| v.flags & VOICE_LAST != 0).count(),
+        5
+    );
+    assert_eq!(
+        voices.iter().filter(|v| v.flags & VOICE_EARLY != 0).count(),
+        5
+    );
     for pair in voices.windows(2) {
         assert_eq!(pair[1].seq, pair[0].seq + 1);
         let step = pair[1].timestamp - pair[0].timestamp;
@@ -178,7 +231,10 @@ fn quiet_and_hot_microphones_end_up_equally_loud() {
         let packets = sent(&scaled(&pcm, by), |_| OPEN);
         let late: Vec<_> = packets.into_iter().filter(|(n, _)| *n > 1_000).collect();
         let level = vowels(&heard_plain(&late));
-        assert!((0.06..0.22).contains(&level), "at {by} the voice is {level}");
+        assert!(
+            (0.06..0.22).contains(&level),
+            "at {by} the voice is {level}"
+        );
     }
 }
 
@@ -195,7 +251,10 @@ fn room_noise_is_not_sent_and_is_removed_from_speech() {
     let voice = speech(10.0, 120.0);
     let both: Vec<f32> = voice.iter().zip(&noise).map(|(a, b)| a + b).collect();
     let held = How { held: true, ..OPEN };
-    let raw = heard_plain(&sent(&both, |_| How { clean: false, ..held }));
+    let raw = heard_plain(&sent(&both, |_| How {
+        clean: false,
+        ..held
+    }));
     let clean = heard_plain(&sent(&both, |_| held));
     // The pause after the third phrase.
     let pause = 6 * RATE as usize + 48_000..7 * RATE as usize + 7_200;
@@ -215,7 +274,11 @@ fn the_talk_key_sends_everything_and_mute_sends_nothing() {
     assert!(decode_voice(&held.last().unwrap().1).unwrap().flags & VOICE_LAST != 0);
     // Nothing from before the key went down.
     assert!(decode_voice(&held[0].1).unwrap().timestamp >= 20 * FRAME as u32);
-    assert!(sent(&speech(3.0, 120.0), |_| How { open: false, ..OPEN }).is_empty());
+    assert!(sent(&speech(3.0, 120.0), |_| How {
+        open: false,
+        ..OPEN
+    })
+    .is_empty());
 }
 
 // The network and the receiving side, on a pretend clock.
@@ -291,9 +354,8 @@ fn listen(input: &[f32], packets: &[(usize, Vec<u8>)], net: &Net) -> Heard {
 
 /// Find each syllable of the input in the output.
 fn behind(input: &[f32], out: &[f32], delay: f64) -> (f64, f64) {
-    let thin = |pcm: &[f32]| -> Vec<f32> {
-        pcm.chunks_exact(8).map(|part| part.iter().sum()).collect()
-    };
+    let thin =
+        |pcm: &[f32]| -> Vec<f32> { pcm.chunks_exact(8).map(|part| part.iter().sum()).collect() };
     let (input, out) = (thin(input), thin(out));
     // Six samples to the millisecond.
     let mut lags = Vec::new();
@@ -353,10 +415,23 @@ fn a_rough_network_is_covered_without_falling_behind() {
         ("busy wifi", 10.0, 0.01, 1, 0.04, 120.0),
         ("mobile", 20.0, 0.01, 2, 0.05, 170.0),
     ] {
-        let net = Net { jitter, loss, burst, ..GOOD };
+        let net = Net {
+            jitter,
+            loss,
+            burst,
+            ..GOOD
+        };
         let heard = listen(&pcm, &packets, &net);
-        println!("{name}: behind {:?} damaged {:.2}%", heard.behind, heard.damaged * 100.0);
-        assert!(heard.damaged < most, "{name}: {:.1}% damaged", heard.damaged * 100.0);
+        println!(
+            "{name}: behind {:?} damaged {:.2}%",
+            heard.behind,
+            heard.damaged * 100.0
+        );
+        assert!(
+            heard.damaged < most,
+            "{name}: {:.1}% damaged",
+            heard.damaged * 100.0
+        );
         assert!(heard.behind.0 < slowest, "{name}: {:?}", heard.behind);
     }
 }
@@ -367,14 +442,20 @@ fn a_stall_is_caught_up_with_and_does_not_click() {
     let packets = sent(&pcm, |_| OPEN);
     let calm = listen(&pcm, &packets, &GOOD);
     for long in [150.0, 400.0, 900.0] {
-        let net = Net { stall: Some((5_600.0, 5_600.0 + long)), ..GOOD };
+        let net = Net {
+            stall: Some((5_600.0, 5_600.0 + long)),
+            ..GOOD
+        };
         let heard = listen(&pcm, &packets, &net);
         // Two phrases later nothing is left of it.
         let tail = 480_000;
         let late = behind(&pcm[tail..], &heard.pcm[tail..], GOOD.delay);
         println!("stall {long}: {late:?}");
         assert!(late.0 < calm.behind.0 + 25.0, "{long} ms left {late:?}");
-        assert!(clicks(&heard.pcm) < clicks(&calm.pcm) * 1.5, "{long} ms clicked");
+        assert!(
+            clicks(&heard.pcm) < clicks(&calm.pcm) * 1.5,
+            "{long} ms clicked"
+        );
     }
 }
 
@@ -431,7 +512,13 @@ fn several_people_are_mixed_without_breaking_up() {
         .collect();
     let begin = Instant::now();
     let mut speakers = Speakers::new();
-    let levels = HashMap::from([(3, Mix { gain: 1.0, quiet: true })]);
+    let levels = HashMap::from([(
+        3,
+        Mix {
+            gain: 1.0,
+            quiet: true,
+        },
+    )]);
     let mut loudest = 0.0f32;
     let mut most = 0;
     for frame in 0..800usize {
@@ -445,7 +532,9 @@ fn several_people_are_mixed_without_breaking_up() {
         }
         let mut out = [0.0; FRAME];
         let mut on = 0;
-        speakers.mix(now, &levels, &mut out, |_, talking| on += usize::from(talking));
+        speakers.mix(now, &levels, &mut out, |_, talking| {
+            on += usize::from(talking)
+        });
         most = most.max(on);
         loudest = loudest.max(peak(&out));
     }
@@ -531,12 +620,21 @@ fn a_call_over_a_bad_network_sounds_like_the_person_talking() {
         "call: {typical:.0} ms from mouth to ear, at worst {worst:.0} ms, packets took {:.0} to {slow:.0} ms and once {slowest:.0} ms, {filled} filled, {late} late",
         trips[0]
     );
-    assert!(typical < slow + 50.0, "{typical:.0} ms, but packets took {slow:.0} ms");
-    assert!(worst < slowest + 100.0, "{worst:.0} ms at worst, but no packet took over {slowest:.0} ms");
+    assert!(
+        typical < slow + 50.0,
+        "{typical:.0} ms, but packets took {slow:.0} ms"
+    );
+    assert!(
+        worst < slowest + 100.0,
+        "{worst:.0} ms at worst, but no packet took over {slowest:.0} ms"
+    );
     // About 420 packets were sent and 17 were lost on the way.
     assert!(filled < 30, "{filled} gaps were guessed");
     let (level, was) = (vowels(&out), vowels(&pcm));
-    assert!(level > was * 0.7 && level < was * 2.5, "{was} became {level}");
+    assert!(
+        level > was * 0.7 && level < was * 2.5,
+        "{was} became {level}"
+    );
 }
 
 /// The real sound card, with nobody in the room. Set RYME_SOUND=1 on a machine
@@ -551,7 +649,9 @@ fn the_sound_card_is_fed_without_running_short() {
         let server = ryme_server::Server::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let invite = server.invite("127.0.0.1");
         tokio::spawn(async move { server.serve().await });
-        ryme_server::connect(&invite, "Me", 1, [0; 32]).await.unwrap()
+        ryme_server::connect(&invite, "Me", 1, [0; 32])
+            .await
+            .unwrap()
     });
     let (speaking, _hear) = tokio::sync::mpsc::unbounded_channel();
     let gate = crate::ear::Gate {

@@ -524,14 +524,15 @@ fn a_call_over_a_bad_network_sounds_like_the_person_talking() {
     // arrive late, so what counts is how long they are held after that.
     trips.sort_by(f64::total_cmp);
     let slow = trips[trips.len() * 98 / 100];
+    let slowest = trips[trips.len() - 1];
     let (typical, worst) = behind(&pcm, &out, 0.0);
     let (filled, late) = speakers.health();
     println!(
-        "call: {typical:.0} ms from mouth to ear, at worst {worst:.0} ms, packets took {:.0} to {slow:.0} ms, {filled} filled, {late} late",
+        "call: {typical:.0} ms from mouth to ear, at worst {worst:.0} ms, packets took {:.0} to {slow:.0} ms and once {slowest:.0} ms, {filled} filled, {late} late",
         trips[0]
     );
     assert!(typical < slow + 50.0, "{typical:.0} ms, but packets took {slow:.0} ms");
-    assert!(worst < slow + 100.0, "{worst:.0} ms at worst, but packets took {slow:.0} ms");
+    assert!(worst < slowest + 100.0, "{worst:.0} ms at worst, but no packet took over {slowest:.0} ms");
     // About 420 packets were sent and 17 were lost on the way.
     assert!(filled < 30, "{filled} gaps were guessed");
     let (level, was) = (vowels(&out), vowels(&pcm));

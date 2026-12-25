@@ -264,6 +264,32 @@ fn room_noise_is_not_sent_and_is_removed_from_speech() {
 }
 
 #[test]
+fn a_fan_is_turned_down_between_phrases() {
+    let fan: Vec<f32> = (0..RATE * 10)
+        .map(|n| {
+            let t = n as f32 / RATE as f32;
+            0.012 * (t * 90.0 * std::f32::consts::TAU).sin()
+                + 0.006 * (t * 180.0 * std::f32::consts::TAU).sin()
+        })
+        .collect();
+    let packets = sent(&fan, |_| OPEN);
+    assert!(packets.len() < 60, "{} packets of fan", packets.len());
+
+    let voice = speech(10.0, 120.0);
+    let both: Vec<f32> = voice.iter().zip(&fan).map(|(a, b)| a + b).collect();
+    let held = How { held: true, ..OPEN };
+    let raw = heard_plain(&sent(&both, |_| How {
+        clean: false,
+        ..held
+    }));
+    let clean = heard_plain(&sent(&both, |_| held));
+    // The pause after the third phrase, once the fan has been heard as a fan.
+    let pause = 7 * RATE as usize + 9_600..7 * RATE as usize + 28_800;
+    let (raw, clean) = (rms(&raw[pause.clone()]), rms(&clean[pause]));
+    assert!(clean < raw * 0.5, "{raw} became {clean}");
+}
+
+#[test]
 fn a_clean_voice_is_not_rewritten() {
     let voice = speech(6.0, 120.0);
     let held = How { held: true, ..OPEN };

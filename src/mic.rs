@@ -114,20 +114,31 @@ impl Mic {
         // is used only while the room itself is noisy, and the switch is faded
         // so a change is not a click.
         let wet = self.room.hear(&pcm, speech, how.clean);
+        let tone = self.room.tone();
         if wet > 0.0 {
             for (sample, clean) in pcm.iter_mut().zip(cleaned) {
                 *sample += (clean - *sample) * wet;
             }
         }
+        // After a sentence the remover still takes a fan for a voice. A fan
+        // that has sat still is turned down instead.
+        let hush = if how.clean && tone { 0.0 } else { 1.0 };
+        let was = self.room.open();
+        self.room.set_open(hush);
+        ramp(&mut pcm, was, hush);
         ramp(
             &mut pcm,
             std::mem::replace(&mut self.kept, how.keep),
             how.keep,
         );
         let level = rms(&pcm);
-        let noticed = self.notice.tick(speech, level);
-        self.level
-            .run(&mut pcm, level, speech > 0.8 && how.keep > 0.99);
+        let noticed = self.notice.tick(speech, level, tone);
+        // A fan is not a quiet talker. Following it would turn the room back up.
+        self.level.run(
+            &mut pcm,
+            level,
+            speech > 0.8 && how.keep > 0.99 && !tone,
+        );
         self.limiter.run(&mut pcm);
         let shown = peak(&pcm);
 
@@ -241,8 +252,14 @@ struct Room {
     quiet: u32,
     /// Frames in a row quiet enough to be a pause rather than a word.
     low: u32,
-    /// The pauses sound like hiss, not like a quiet room.
-    hiss: bool,
+    /// Recent frame levels. A fan stays flat. A voice does not.
+    hist: [f32; 20],
+    filled: usize,
+    at: usize,
+    /// This room has already been heard as noise.
+    noisy: bool,
+    /// 1 while a voice may pass. 0 while a fan is turned down.
+    open: f32,
 }
 
 impl Room {
@@ -253,8 +270,38 @@ impl Room {
             last: 0.0,
             quiet: 0,
             low: 0,
-            hiss: false,
+            hist: [0.0; 20],
+            filled: 0,
+            at: 0,
+            noisy: false,
+            open: 1.0,
         }
+    }
+
+    fn open(&self) -> f32 {
+        self.open
+    }
+
+    fn set_open(&mut self, open: f32) {
+        self.open = open;
+    }
+
+    fn tone(&self) -> bool {
+        if self.filled < self.hist.len() {
+            return false;
+        }
+        let mean = self.hist.iter().sum::<f32>() / self.hist.len() as f32;
+        // A quiet talker still moves. A fan does not, and it stays below a voice.
+        if mean < 0.0015 || mean > 0.02 {
+            return false;
+        }
+        let var = self
+            .hist
+            .iter()
+            .map(|level| (level - mean) * (level - mean))
+            .sum::<f32>()
+            / self.hist.len() as f32;
+        var.sqrt() / mean < 0.12
     }
 
     fn hear(&mut self, pcm: &Pcm, speech: f32, clean: bool) -> f32 {
@@ -263,6 +310,9 @@ impl Room {
         // is too short, and a jump in level is not the room.
         let steady = level < self.last * 1.8 + 0.0015;
         self.last = level;
+        self.hist[self.at] = level;
+        self.at = (self.at + 1) % self.hist.len();
+        self.filled = (self.filled + 1).min(self.hist.len());
         if speech < 0.4 {
             self.quiet = self.quiet.saturating_add(1);
         } else {
@@ -276,30 +326,23 @@ impl Room {
         }
         if level < self.floor {
             self.floor = self.floor * 0.9 + level * 0.1;
-        } else if self.quiet > 15 && steady {
+        } else if (self.quiet > 15 || self.tone()) && steady {
             self.floor += (level - self.floor) * 0.12;
         }
         self.floor = self.floor.clamp(0.000_01, 0.05);
-        // A quiet pause crosses zero rarely. Hiss crosses it all the time.
-        // Judge only a stretch that stayed quiet, so the start of a word is
-        // not mistaken for the room.
-        if self.low > 20 && self.quiet > 15 && steady && level > 0.002 {
-            let mut crosses = 0u32;
-            for pair in pcm.windows(2) {
-                if pair[0].is_sign_positive() != pair[1].is_sign_positive() {
-                    crosses += 1;
-                }
-            }
-            let zcr = crosses as f32 / (FRAME - 1) as f32;
-            if zcr > 0.18 {
-                self.hiss = true;
-            } else if zcr < 0.08 {
-                self.hiss = false;
-            }
+        // Clean a noisy pause, and a fan that sits still. Leave a voice dry:
+        // the remover rewrites it, and a clean recording then sounds worse.
+        let pause = self.low > 20 && self.quiet > 15;
+        if self.floor > 0.003 && (pause || self.tone()) {
+            self.noisy = true;
+        } else if self.floor < 0.0015 {
+            self.noisy = false;
         }
+        // Once the room is known to be noisy, clean as soon as the voice stops.
+        // Speech itself stays dry.
         let want = if !clean {
             0.0
-        } else if self.hiss && self.floor > 0.003 {
+        } else if self.noisy && (self.tone() || level < 0.012) {
             1.0
         } else {
             0.0
@@ -330,7 +373,7 @@ impl Notice {
 
     /// Starting takes a clear sign. Continuing takes much less, or a soft
     /// syllable in the middle of a sentence would end it.
-    fn tick(&mut self, speech: f32, level: f32) -> bool {
+    fn tick(&mut self, speech: f32, level: f32, tone: bool) -> bool {
         let above = level > (self.floor * 4.0).max(0.002);
         self.floor = if level < self.floor {
             self.floor * 0.9 + level * 0.1
@@ -340,7 +383,10 @@ impl Notice {
             (self.floor * if speech < 0.5 { 1.01 } else { 1.001 }).min(0.02)
         }
         .max(0.000_01);
-        let sign = if self.hold > 0 {
+        // A fan can look like speech to the detector. It does not move.
+        let sign = if tone {
+            false
+        } else if self.hold > 0 {
             speech > 0.5 || (speech > 0.25 && above)
         } else {
             level > 0.0005 && (speech > 0.7 || (speech > 0.5 && above))

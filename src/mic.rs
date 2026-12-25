@@ -16,8 +16,9 @@ use crate::playout::PACKET;
 const BITRATE: i32 = 64_000;
 /// Frames kept from before speech was noticed. The first consonant is in them.
 const BEFORE: usize = 4;
-/// Quiet frames sent after speech. Shorter chops the ends of words.
-const HOLD: u32 = 25;
+/// Quiet frames sent after speech. A short hangover ends a sentence early
+/// and the next word starts a new run, which is heard as a gap.
+const HOLD: u32 = 70;
 
 /// Speech in the middle of a word sits about here, 18 dB below full scale.
 const LEVEL: f32 = 0.12;
@@ -46,6 +47,7 @@ pub struct Mic {
     limiter: Limiter,
     kept: f32,
     notice: Notice,
+    room: Room,
     recent: VecDeque<Pcm>,
     encoder: Encoder,
     /// First half of a packet.
@@ -72,6 +74,7 @@ impl Mic {
             limiter: Limiter::new(),
             kept: 1.0,
             notice: Notice::new(),
+            room: Room::new(),
             recent: VecDeque::with_capacity(BEFORE),
             encoder,
             half: None,
@@ -106,8 +109,15 @@ impl Mic {
         let loud = pcm.map(|sample| sample * 32_768.0);
         let mut clean = [0.0; FRAME];
         let speech = self.denoise.process_frame(&mut clean, &loud);
-        if how.clean {
-            pcm = clean.map(|sample| sample / 32_768.0);
+        let cleaned = clean.map(|sample| sample / 32_768.0);
+        // Denoise runs for the speech detector either way. The cleaned sound
+        // is used only while the room itself is noisy, and the switch is faded
+        // so a change is not a click.
+        let wet = self.room.hear(&pcm, speech, how.clean);
+        if wet > 0.0 {
+            for (sample, clean) in pcm.iter_mut().zip(cleaned) {
+                *sample += (clean - *sample) * wet;
+            }
         }
         ramp(
             &mut pcm,
@@ -219,6 +229,87 @@ impl Mic {
             self.seq = self.seq.wrapping_add(1);
             send(packet);
         }
+    }
+}
+
+/// How much of the cleaned sound to use. A quiet room stays dry.
+struct Room {
+    floor: f32,
+    wet: f32,
+    last: f32,
+    /// Frames in a row with no speech. A consonant is shorter than a pause.
+    quiet: u32,
+    /// Frames in a row quiet enough to be a pause rather than a word.
+    low: u32,
+    /// The pauses sound like hiss, not like a quiet room.
+    hiss: bool,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self {
+            floor: 0.001,
+            wet: 0.0,
+            last: 0.0,
+            quiet: 0,
+            low: 0,
+            hiss: false,
+        }
+    }
+
+    fn hear(&mut self, pcm: &Pcm, speech: f32, clean: bool) -> f32 {
+        let level = rms(pcm);
+        // The floor follows a pause that lasts. A consonant or a word starting
+        // is too short, and a jump in level is not the room.
+        let steady = level < self.last * 1.8 + 0.0015;
+        self.last = level;
+        if speech < 0.4 {
+            self.quiet = self.quiet.saturating_add(1);
+        } else {
+            self.quiet = 0;
+        }
+        // A pause stays down. A consonant rises within a few frames.
+        if level < 0.012 {
+            self.low = self.low.saturating_add(1);
+        } else {
+            self.low = 0;
+        }
+        if level < self.floor {
+            self.floor = self.floor * 0.9 + level * 0.1;
+        } else if self.quiet > 15 && steady {
+            self.floor += (level - self.floor) * 0.12;
+        }
+        self.floor = self.floor.clamp(0.000_01, 0.05);
+        // A quiet pause crosses zero rarely. Hiss crosses it all the time.
+        // Judge only a stretch that stayed quiet, so the start of a word is
+        // not mistaken for the room.
+        if self.low > 20 && self.quiet > 15 && steady && level > 0.002 {
+            let mut crosses = 0u32;
+            for pair in pcm.windows(2) {
+                if pair[0].is_sign_positive() != pair[1].is_sign_positive() {
+                    crosses += 1;
+                }
+            }
+            let zcr = crosses as f32 / (FRAME - 1) as f32;
+            if zcr > 0.18 {
+                self.hiss = true;
+            } else if zcr < 0.08 {
+                self.hiss = false;
+            }
+        }
+        let want = if !clean {
+            0.0
+        } else if self.hiss && self.floor > 0.003 {
+            1.0
+        } else {
+            0.0
+        };
+        // About 40 ms from dry to cleaned, and back.
+        self.wet += (want - self.wet) * 0.25;
+        if self.wet < 0.01 && want == 0.0 {
+            self.wet = 0.0;
+        }
+        self.wet
     }
 }
 

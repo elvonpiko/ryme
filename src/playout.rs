@@ -76,6 +76,12 @@ impl Cushion {
             return;
         }
         self.seen.push_back((at, trip));
+        // A path that just got faster should not keep the old slow trips.
+        if let Some(prev) = self.quickest {
+            if trip + 40.0 < prev {
+                self.seen.retain(|&(_, old)| old <= trip + 30.0);
+            }
+        }
         while self.seen.len() > HISTORY
             || self
                 .seen

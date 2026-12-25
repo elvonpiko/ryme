@@ -25,6 +25,8 @@ const VOICE_PER_SPEAKER: usize = 8;
 // The age limit still drops anything older than 100 ms.
 const VOICE_PER_LISTENER: usize = 256;
 const MAX_CONNECTIONS: usize = 64;
+/// Handshakes that have not finished yet. They must not take a seat.
+const MAX_HANDSHAKES: usize = 64;
 const CONTROL_PER_SECOND: u32 = 30;
 // A TCP read can deliver a backlog in one go. The outbound queue keeps the
 // newest frames of that burst. This cap only stops a flood.
@@ -35,6 +37,7 @@ const ADMIT_WAIT: Duration = Duration::from_secs(5);
 const WRITE_WAIT: Duration = Duration::from_secs(15);
 
 static OPEN: AtomicUsize = AtomicUsize::new(0);
+static HANDSHAKES: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone)]
 struct Pipes {
@@ -226,6 +229,21 @@ pub(crate) fn claim_connection() -> bool {
 
 pub(crate) fn release_connection() {
     OPEN.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// A TCP handshake that has not finished. False when too many are already open.
+pub(crate) fn claim_handshake() -> bool {
+    let open = HANDSHAKES.fetch_add(1, Ordering::Relaxed);
+    if open >= MAX_HANDSHAKES {
+        HANDSHAKES.fetch_sub(1, Ordering::Relaxed);
+        false
+    } else {
+        true
+    }
+}
+
+pub(crate) fn release_handshake() {
+    HANDSHAKES.fetch_sub(1, Ordering::Relaxed);
 }
 
 pub async fn run(conn: quinn::Connection, world: Arc<Mutex<World>>) {

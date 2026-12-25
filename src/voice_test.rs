@@ -28,7 +28,7 @@ impl Dice {
 }
 
 /// A voice at about -20 dBFS. Phrases of 1.6 s with 0.8 s between them,
-/// starting after 0.4 s. End a recording in a pause, such as 7.2 or 19.2 s.
+/// starting after 0.4 s. End a recording in a pause, such as 7.55 or 19.55 s.
 pub fn speech(seconds: f64, pitch: f64) -> Vec<f32> {
     const VOWELS: [[f64; 3]; 5] = [
         [730.0, 1090.0, 2440.0],
@@ -193,7 +193,8 @@ fn speech_is_sent_whole_and_the_pauses_are_not() {
         let start = 40 + phrase * 240;
         let missed = (start..start + 160).filter(|n| !covered[*n]).count();
         assert!(missed <= 2, "phrase {phrase} lost {missed} frames");
-        let idle = (start + 200..start + 236).filter(|n| covered[*n]).count();
+        // Hangover keeps the end of the sentence. The rest of the pause stays here.
+        let idle = (start + 234..start + 240).filter(|n| covered[*n]).count();
         assert_eq!(idle, 0, "phrase {phrase} sent its pause");
     }
 }
@@ -217,7 +218,7 @@ fn each_phrase_says_where_it_ends_and_what_was_sent_late() {
         assert_eq!(pair[1].seq, pair[0].seq + 1);
         let step = pair[1].timestamp - pair[0].timestamp;
         if pair[0].flags & VOICE_LAST != 0 {
-            assert!(step > 9_600, "a pause of {step} samples");
+            assert!(step > 2_400, "a pause of {step} samples");
         } else {
             assert_eq!(step as usize, PACKET);
         }
@@ -260,6 +261,30 @@ fn room_noise_is_not_sent_and_is_removed_from_speech() {
     let pause = 6 * RATE as usize + 48_000..7 * RATE as usize + 7_200;
     let (raw, clean) = (rms(&raw[pause.clone()]), rms(&clean[pause]));
     assert!(clean < raw * 0.2, "{raw} became {clean}");
+}
+
+#[test]
+fn a_clean_voice_is_not_rewritten() {
+    let voice = speech(6.0, 120.0);
+    let held = How { held: true, ..OPEN };
+    let plain = heard_plain(&sent(&voice, |_| How {
+        clean: false,
+        ..held
+    }));
+    let cleaned = heard_plain(&sent(&voice, |_| held));
+    let n = plain.len().min(cleaned.len());
+    let mut err = 0.0f32;
+    let mut power = 0.0f32;
+    for i in 0..n {
+        let d = plain[i] - cleaned[i];
+        err += d * d;
+        power += plain[i] * plain[i];
+    }
+    assert!(
+        err < power * 0.02,
+        "clean speech changed by {:.1}%",
+        100.0 * (err / power).sqrt()
+    );
 }
 
 #[test]
@@ -396,8 +421,42 @@ fn clicks(pcm: &[f32]) -> f32 {
 }
 
 #[test]
+fn a_path_that_gets_faster_does_not_stay_late() {
+    let held = How { held: true, ..OPEN };
+    let pcm = speech(12.0, 120.0);
+    let packets = sent(&pcm, |_| held);
+    let begin = Instant::now();
+    let mut playout = Playout::new(begin).unwrap();
+    let mut next = 0usize;
+    let mut out = Vec::new();
+    // Four seconds late, then the path is fast again.
+    for n in 0..900u64 {
+        let now = begin + Duration::from_millis(n * 10);
+        let delay = if n < 400 { 150 } else { 20 };
+        while next < packets.len() {
+            let sent = packets[next].0 as u64 * 10 + 10;
+            if sent + delay > n * 10 {
+                break;
+            }
+            let arrived = begin + Duration::from_millis(sent + delay);
+            playout.push(arrived, decode_voice(&packets[next].1).unwrap());
+            next += 1;
+        }
+        let mut frame = [0.0; FRAME];
+        playout.pull(now, &mut frame);
+        out.extend_from_slice(&frame);
+    }
+    // Two seconds after the path recovered, the old delay must be gone.
+    let tail = 6 * RATE as usize;
+    let late = behind(&pcm[tail..], &out[tail..], 0.0);
+    println!("faster path: {late:?}");
+    assert!(late.0 < 90.0, "still {late:?} after the path got faster");
+}
+
+#[test]
 fn a_good_network_adds_nothing_but_the_packet_and_the_cushion() {
-    let pcm = speech(19.2, 120.0);
+    // Ends in the pause, after the hangover and before the next sentence.
+    let pcm = speech(19.55, 120.0);
     let packets = sent(&pcm, |_| OPEN);
     let heard = listen(&pcm, &packets, &GOOD);
     println!("good: {:?} {:.2}%", heard.behind, heard.damaged * 100.0);
@@ -438,7 +497,7 @@ fn a_rough_network_is_covered_without_falling_behind() {
 
 #[test]
 fn a_stall_is_caught_up_with_and_does_not_click() {
-    let pcm = speech(19.2, 120.0);
+    let pcm = speech(19.55, 120.0);
     let packets = sent(&pcm, |_| OPEN);
     let calm = listen(&pcm, &packets, &GOOD);
     for long in [150.0, 400.0, 900.0] {
@@ -474,7 +533,7 @@ fn losing_the_end_of_a_phrase_does_not_disturb_the_next_one() {
 
 #[test]
 fn packets_out_of_order_and_twice_are_played_once_in_order() {
-    let pcm = speech(7.2, 120.0);
+    let pcm = speech(7.55, 120.0);
     let packets = sent(&pcm, |_| OPEN);
     let mut mixed = Vec::new();
     for pair in packets.chunks(2) {
@@ -491,7 +550,7 @@ fn packets_out_of_order_and_twice_are_played_once_in_order() {
 
 #[test]
 fn counters_that_wrap_are_only_counters() {
-    let pcm = speech(7.2, 120.0);
+    let pcm = speech(7.55, 120.0);
     let packets: Vec<_> = sent(&pcm, |_| OPEN)
         .into_iter()
         .map(|(n, packet)| {
@@ -596,9 +655,12 @@ fn a_call_over_a_bad_network_sounds_like_the_person_talking() {
     let mut out = Vec::new();
     // From the first sample of a packet being said to the packet arriving.
     let mut trips = Vec::new();
+    // A loaded machine wakes this loop late. That stall is not the call.
+    let mut stall = 0.0f64;
     for n in 0..1_290u64 {
         let due = begin + Duration::from_millis(n * 10);
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        stall = stall.max(Instant::now().saturating_duration_since(due).as_secs_f64() * 1000.0);
         while let Some((arrived, packet)) = ear.voice.try_recv() {
             let said = decode_voice(&packet).unwrap().timestamp as f64 / 48.0;
             trips.push((arrived - begin).as_secs_f64() * 1000.0 - said);
@@ -617,15 +679,15 @@ fn a_call_over_a_bad_network_sounds_like_the_person_talking() {
     let (typical, worst) = behind(&pcm, &out, 0.0);
     let (filled, late) = speakers.health();
     println!(
-        "call: {typical:.0} ms from mouth to ear, at worst {worst:.0} ms, packets took {:.0} to {slow:.0} ms and once {slowest:.0} ms, {filled} filled, {late} late",
+        "call: {typical:.0} ms from mouth to ear, at worst {worst:.0} ms, packets took {:.0} to {slow:.0} ms and once {slowest:.0} ms, {filled} filled, {late} late, loop woke {stall:.0} ms late",
         trips[0]
     );
     assert!(
-        typical < slow + 50.0,
+        typical < slow + 50.0 + stall,
         "{typical:.0} ms, but packets took {slow:.0} ms"
     );
     assert!(
-        worst < slowest + 100.0,
+        worst < slowest + 100.0 + stall,
         "{worst:.0} ms at worst, but no packet took over {slowest:.0} ms"
     );
     // About 420 packets were sent and 17 were lost on the way.

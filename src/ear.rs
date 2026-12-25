@@ -2537,6 +2537,7 @@ fn evdev_code(letter: char) -> u16 {
     KEYS.get(index).copied().unwrap_or(47)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn mac_hid(letter: char) -> u16 {
     match letter.to_ascii_uppercase() {
         'A' => 0x00,

@@ -123,8 +123,10 @@ impl Server {
                 }
                 accepted = self.tcp.accept() => {
                     let Ok((stream, peer)) = accepted else { continue };
-                    if !session::claim_connection() {
-                        tracing::info!(%peer, "connection refused, server is full");
+                    // The seat is taken only after the handshake. Idle sockets
+                    // must not fill the server, and too many of them are refused.
+                    if !session::claim_handshake() {
+                        tracing::info!(%peer, "connection refused, too many handshakes");
                         continue;
                     }
                     let world = Arc::clone(&self.world);
@@ -138,11 +140,19 @@ impl Server {
                                 _ => Err(()),
                             }
                         };
-                        match handshake.await {
-                            Ok(tls) => session::run_tcp(peer, tls, world).await,
+                        let finished = handshake.await;
+                        session::release_handshake();
+                        match finished {
+                            Ok(tls) => {
+                                if !session::claim_connection() {
+                                    tracing::info!(%peer, "connection refused, server is full");
+                                    return;
+                                }
+                                session::run_tcp(peer, tls, world).await;
+                                session::release_connection();
+                            }
                             Err(()) => tracing::info!(%peer, "tcp handshake rejected"),
                         }
-                        session::release_connection();
                     });
                 }
             }

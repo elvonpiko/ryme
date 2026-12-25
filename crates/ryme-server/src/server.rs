@@ -104,19 +104,25 @@ impl Server {
                         let _ = incoming.retry();
                         continue;
                     }
-                    if !session::claim_connection() {
-                        tracing::info!(%peer, "connection refused, server is full");
+                    // The seat is taken only after the handshake. A stalled
+                    // handshake must not fill the server.
+                    if !session::claim_handshake() {
+                        tracing::info!(%peer, "connection refused, too many handshakes");
                         continue;
                     }
                     let world = Arc::clone(&self.world);
                     tokio::spawn(async move {
                         let result =
                             tokio::time::timeout(std::time::Duration::from_secs(5), incoming).await;
+                        session::release_handshake();
                         let Ok(Ok(conn)) = result else {
-                            session::release_connection();
                             tracing::info!(%peer, "handshake rejected");
                             return;
                         };
+                        if !session::claim_connection() {
+                            tracing::info!(%peer, "connection refused, server is full");
+                            return;
+                        }
                         session::run(conn, world).await;
                         session::release_connection();
                     });

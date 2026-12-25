@@ -497,6 +497,8 @@ fn run(
         if let Some(sender) = sender.as_mut() {
             let skipped = pull_capture(&mut cap_rx, &mut cap_pace, &mut cap_48, seen_cap);
             sender.skip(at_48k(skipped, seen_cap));
+            // Samples the ring could not take are still time that passed.
+            sender.skip(at_48k(take_capture_dropped() as usize, seen_cap));
             // The microphone was away, so no samples arrived and the clock
             // stood still. Listeners would hear everything after it as late.
             let away = captured.elapsed();
@@ -1207,6 +1209,23 @@ struct HeldInput {
 static CAPTURE_OVERRUNS: AtomicU32 = AtomicU32::new(0);
 #[cfg(not(target_os = "linux"))]
 static CAPTURE_OVERRUN_TOTAL: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(target_os = "linux"))]
+static CAPTURE_DROPPED: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(not(target_os = "linux"))]
+fn note_capture_drop(frames: usize) {
+    CAPTURE_DROPPED.fetch_add(frames as u32, Ordering::Relaxed);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn take_capture_dropped() -> u32 {
+    CAPTURE_DROPPED.swap(0, Ordering::Relaxed)
+}
+
+#[cfg(target_os = "linux")]
+fn take_capture_dropped() -> u32 {
+    0
+}
 
 /// Microphone blocks the capture ring could not take. The counter is cleared.
 #[cfg(not(target_os = "linux"))]
@@ -1431,6 +1450,7 @@ fn build_input(name: &str, broken: Arc<AtomicBool>) -> Option<(cpal::Stream, u32
                 if producer.slots() == 0 {
                     CAPTURE_OVERRUNS.fetch_add(1, Ordering::Relaxed);
                     CAPTURE_OVERRUN_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    note_capture_drop(data.len() / channels.max(1));
                     return;
                 }
                 push_captured(&mut producer, data, channels);

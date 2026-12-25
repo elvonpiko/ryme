@@ -227,6 +227,8 @@ impl Mic {
         pcm[FRAME..].copy_from_slice(second);
         let mut opus = [0u8; 1000];
         let Ok(size) = self.encoder.encode_float(&pcm, &mut opus) else {
+            // The packet is gone. The next one must not reuse this number.
+            self.seq = self.seq.wrapping_add(1);
             return;
         };
         let packet = VoicePacket {

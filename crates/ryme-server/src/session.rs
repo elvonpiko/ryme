@@ -246,6 +246,24 @@ pub(crate) fn release_handshake() {
     HANDSHAKES.fetch_sub(1, Ordering::Relaxed);
 }
 
+/// Holds a handshake slot until this is dropped, including when the task panics.
+pub(crate) struct HandshakeSeat;
+
+impl Drop for HandshakeSeat {
+    fn drop(&mut self) {
+        release_handshake();
+    }
+}
+
+/// Holds a connection seat until this is dropped, including when the task panics.
+pub(crate) struct ConnectionSeat;
+
+impl Drop for ConnectionSeat {
+    fn drop(&mut self) {
+        release_connection();
+    }
+}
+
 pub async fn run(conn: quinn::Connection, world: Arc<Mutex<World>>) {
     let peer = conn.remote_address();
     tracing::info!(%peer, "connected");
@@ -379,6 +397,9 @@ fn drain_frames(
                 if let ClientMsg::Probe { pass, nonce } = msg {
                     // A probe must not take the seat. The live call stays up
                     // until a datagram echo has proved this path.
+                    if !pace.allow(false) {
+                        return Ok(false);
+                    }
                     let ack = world.lock().expect("hub").hub.admits(&pass);
                     let reply = if ack {
                         ServerMsg::ProbeAck { nonce }

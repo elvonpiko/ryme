@@ -1117,6 +1117,8 @@ fn drain_tcp_in(
             Ok(Some((tag, payload, n))) => {
                 let owned = payload.to_vec();
                 acc.drain(..n);
+                // Voice, control, or a pong all mean the other side is still there.
+                saw = true;
                 if tag == TCP_VOICE {
                     voice_in.push(owned);
                     continue;

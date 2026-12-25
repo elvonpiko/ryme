@@ -110,11 +110,12 @@ impl Server {
                         tracing::info!(%peer, "connection refused, too many handshakes");
                         continue;
                     }
+                    let handshake = session::HandshakeSeat;
                     let world = Arc::clone(&self.world);
                     tokio::spawn(async move {
                         let result =
                             tokio::time::timeout(std::time::Duration::from_secs(5), incoming).await;
-                        session::release_handshake();
+                        drop(handshake);
                         let Ok(Ok(conn)) = result else {
                             tracing::info!(%peer, "handshake rejected");
                             return;
@@ -123,8 +124,8 @@ impl Server {
                             tracing::info!(%peer, "connection refused, server is full");
                             return;
                         }
+                        let _seat = session::ConnectionSeat;
                         session::run(conn, world).await;
-                        session::release_connection();
                     });
                 }
                 accepted = self.tcp.accept() => {
@@ -135,6 +136,7 @@ impl Server {
                         tracing::info!(%peer, "connection refused, too many handshakes");
                         continue;
                     }
+                    let seat = session::HandshakeSeat;
                     let world = Arc::clone(&self.world);
                     let acceptor = acceptor.clone();
                     tokio::spawn(async move {
@@ -147,15 +149,15 @@ impl Server {
                             }
                         };
                         let finished = handshake.await;
-                        session::release_handshake();
+                        drop(seat);
                         match finished {
                             Ok(tls) => {
                                 if !session::claim_connection() {
                                     tracing::info!(%peer, "connection refused, server is full");
                                     return;
                                 }
+                                let _seat = session::ConnectionSeat;
                                 session::run_tcp(peer, tls, world).await;
-                                session::release_connection();
                             }
                             Err(()) => tracing::info!(%peer, "tcp handshake rejected"),
                         }

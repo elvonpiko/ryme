@@ -417,6 +417,8 @@ fn run(
 ) {
     let cap_rates = Arc::new(AtomicU32::new(0));
     let play_rates = Arc::new(AtomicU32::new(0));
+    let cap_opens = Arc::new(AtomicU32::new(0));
+    let play_opens = Arc::new(AtomicU32::new(0));
     let play_need = Arc::new(AtomicU32::new(0));
     raise_priority();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -427,6 +429,7 @@ fn run(
         applied_in,
         fail_in,
         cap_rates.clone(),
+        cap_opens.clone(),
     );
     let playback = spawn_playback(
         stop.clone(),
@@ -435,6 +438,7 @@ fn run(
         applied_out,
         fail_out,
         play_rates.clone(),
+        play_opens.clone(),
         play_need.clone(),
     );
     let (cap_rate, cap_rx, mic, cap_thread) = wait_device(capture, deadline);
@@ -455,6 +459,8 @@ fn run(
     let mut pending_play = Vec::<f32>::new();
     let mut seen_cap = cap_rate;
     let mut seen_play = play_rate;
+    let mut seen_cap_open = cap_opens.load(Ordering::Relaxed);
+    let mut seen_play_open = play_opens.load(Ordering::Relaxed);
     let mut tone_phase = 0.0f32;
     let mut duck = Duck::default();
     let mut margin = Margin::new(&SHORT);
@@ -462,14 +468,22 @@ fn run(
     let mut captured = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        if follow_rate(&cap_rates, &mut seen_cap) {
+        if follow_open(&cap_opens, &mut seen_cap_open, &cap_rates, &mut seen_cap)
+            || follow_rate(&cap_rates, &mut seen_cap)
+        {
             cap_pace = Rate::new(seen_cap, RATE);
             cap_48.clear();
             if let Some(rx) = cap_rx.as_mut() {
                 discard_consumer(rx);
             }
         }
-        if follow_rate(&play_rates, &mut seen_play) {
+        if follow_open(
+            &play_opens,
+            &mut seen_play_open,
+            &play_rates,
+            &mut seen_play,
+        ) || follow_rate(&play_rates, &mut seen_play)
+        {
             play_pace = Rate::new(RATE, seen_play);
             pending_play.clear();
         }
@@ -702,6 +716,8 @@ fn preview_loop(
 ) {
     let cap_rates = Arc::new(AtomicU32::new(0));
     let play_rates = Arc::new(AtomicU32::new(0));
+    let cap_opens = Arc::new(AtomicU32::new(0));
+    let play_opens = Arc::new(AtomicU32::new(0));
     let deadline = Instant::now() + Duration::from_secs(2);
     let capture = spawn_capture(
         stop.clone(),
@@ -710,6 +726,7 @@ fn preview_loop(
         applied_in,
         fail_in,
         cap_rates.clone(),
+        cap_opens.clone(),
     );
     let playback = spawn_playback(
         stop.clone(),
@@ -718,6 +735,7 @@ fn preview_loop(
         applied_out,
         fail_out,
         play_rates.clone(),
+        play_opens.clone(),
         Arc::new(AtomicU32::new(0)),
     );
     let (cap_rate, cap_rx, _, cap_thread) = wait_device(capture, deadline);
@@ -728,18 +746,28 @@ fn preview_loop(
     let mut play_pace = Rate::new(RATE, play_rate);
     let mut seen_cap = cap_rate;
     let mut seen_play = play_rate;
+    let mut seen_cap_open = cap_opens.load(Ordering::Relaxed);
+    let mut seen_play_open = play_opens.load(Ordering::Relaxed);
     let mut cap_48 = Vec::<f32>::new();
     let mut pending = Vec::<f32>::new();
     let mut phase = 0.0f32;
     while !stop.load(Ordering::Relaxed) {
-        if follow_rate(&cap_rates, &mut seen_cap) {
+        if follow_open(&cap_opens, &mut seen_cap_open, &cap_rates, &mut seen_cap)
+            || follow_rate(&cap_rates, &mut seen_cap)
+        {
             cap_pace = Rate::new(seen_cap, RATE);
             cap_48.clear();
             if let Some(rx) = cap_rx.as_mut() {
                 discard_consumer(rx);
             }
         }
-        if follow_rate(&play_rates, &mut seen_play) {
+        if follow_open(
+            &play_opens,
+            &mut seen_play_open,
+            &play_rates,
+            &mut seen_play,
+        ) || follow_rate(&play_rates, &mut seen_play)
+        {
             play_pace = Rate::new(RATE, seen_play);
             pending.clear();
         }
@@ -790,12 +818,13 @@ fn spawn_capture(
     applied: Arc<Mutex<String>>,
     failed: Arc<AtomicBool>,
     rate_out: Arc<AtomicU32>,
+    opens: Arc<AtomicU32>,
 ) -> DeviceStart<Consumer<f32>> {
     let (producer, consumer) = RingBuffer::<f32>::new(RING);
     let (ready_tx, ready) = std::sync::mpsc::sync_channel(1);
     let thread = thread::spawn(move || {
         capture_thread(
-            stop, producer, ready_tx, name, reset, applied, failed, rate_out,
+            stop, producer, ready_tx, name, reset, applied, failed, rate_out, opens,
         )
     });
     DeviceStart {
@@ -812,13 +841,14 @@ fn spawn_playback(
     applied: Arc<Mutex<String>>,
     failed: Arc<AtomicBool>,
     rate_out: Arc<AtomicU32>,
+    opens: Arc<AtomicU32>,
     play_need: Arc<AtomicU32>,
 ) -> DeviceStart<Producer<f32>> {
     let (producer, consumer) = RingBuffer::<f32>::new(RING);
     let (ready_tx, ready) = std::sync::mpsc::sync_channel(1);
     let thread = thread::spawn(move || {
         playback_thread(
-            stop, consumer, ready_tx, name, reset, applied, failed, rate_out, play_need,
+            stop, consumer, ready_tx, name, reset, applied, failed, rate_out, opens, play_need,
         )
     });
     DeviceStart {
@@ -838,6 +868,7 @@ fn capture_thread(
     applied: Arc<Mutex<String>>,
     failed: Arc<AtomicBool>,
     rate_out: Arc<AtomicU32>,
+    opens: Arc<AtomicU32>,
 ) {
     let mut pcm: Option<alsa::Pcm> = None;
     let mut opened_name = String::new();
@@ -868,6 +899,7 @@ fn capture_thread(
                     opened_name = used.clone();
                     *applied.lock().unwrap() = used;
                     rate_out.store(rate, Ordering::Relaxed);
+                    note_open(&opens);
                     if !announced {
                         let _ = ready.send((true, rate));
                         announced = true;
@@ -920,6 +952,7 @@ fn playback_thread(
     applied: Arc<Mutex<String>>,
     failed: Arc<AtomicBool>,
     rate_out: Arc<AtomicU32>,
+    opens: Arc<AtomicU32>,
     play_need: Arc<AtomicU32>,
 ) {
     let mut pcm: Option<alsa::Pcm> = None;
@@ -954,6 +987,7 @@ fn playback_thread(
                     opened_name = used.clone();
                     *applied.lock().unwrap() = used;
                     rate_out.store(rate, Ordering::Relaxed);
+                    note_open(&opens);
                     if !announced {
                         let _ = ready.send((true, rate));
                         announced = true;
@@ -1258,6 +1292,7 @@ fn capture_thread(
     applied: Arc<Mutex<String>>,
     failed: Arc<AtomicBool>,
     rate_out: Arc<AtomicU32>,
+    opens: Arc<AtomicU32>,
 ) {
     let mut announced = false;
     let mut current: Option<HeldInput> = None;
@@ -1288,6 +1323,7 @@ fn capture_thread(
                     });
                     *applied.lock().unwrap() = used;
                     rate_out.store(rate, Ordering::Relaxed);
+                    note_open(&opens);
                     if !announced {
                         let _ = ready.send((true, rate));
                         announced = true;
@@ -1345,6 +1381,7 @@ fn playback_thread(
     applied: Arc<Mutex<String>>,
     failed: Arc<AtomicBool>,
     rate_out: Arc<AtomicU32>,
+    opens: Arc<AtomicU32>,
     play_need: Arc<AtomicU32>,
 ) {
     let shared = Arc::new(Mutex::new(Some(consumer)));
@@ -1388,6 +1425,7 @@ fn playback_thread(
                     });
                     *applied.lock().unwrap() = used;
                     rate_out.store(rate, Ordering::Relaxed);
+                    note_open(&opens);
                     if !announced {
                         let _ = ready.send((true, rate));
                         announced = true;
@@ -1409,6 +1447,7 @@ fn playback_thread(
                             *applied.lock().unwrap() = opened.clone();
                             *name.lock().unwrap() = opened;
                             rate_out.store(rate, Ordering::Relaxed);
+                            note_open(&opens);
                             continue;
                         }
                     }
@@ -2012,6 +2051,30 @@ fn follow_rate(slot: &AtomicU32, seen: &mut u32) -> bool {
     true
 }
 
+/// A device opened again, including one that kept the same sample rate.
+/// Leftover samples from the previous device are then dropped.
+fn follow_open(
+    opens: &AtomicU32,
+    seen_open: &mut u32,
+    rates: &AtomicU32,
+    seen_rate: &mut u32,
+) -> bool {
+    let open = opens.load(Ordering::Relaxed);
+    if open == *seen_open {
+        return false;
+    }
+    *seen_open = open;
+    let rate = rates.load(Ordering::Relaxed);
+    if rate != 0 {
+        *seen_rate = rate;
+    }
+    true
+}
+
+fn note_open(opens: &AtomicU32) {
+    opens.fetch_add(1, Ordering::Relaxed);
+}
+
 fn discard_consumer(rx: &mut Consumer<f32>) {
     let mut scratch = [0f32; 1024];
     loop {
@@ -2612,6 +2675,19 @@ mod tests {
         assert_eq!(capture_skip(9_600, 48_000), 0);
         assert_eq!(capture_skip(16_384, 48_000), 16_384 - 9_600);
         assert_eq!(at_48k(4_410, 44_100), 4_800);
+    }
+
+    #[test]
+    fn a_device_opened_again_at_the_same_rate_drops_the_old_sound() {
+        let opens = AtomicU32::new(1);
+        let rates = AtomicU32::new(48_000);
+        let mut seen_open = 1;
+        let mut seen_rate = 48_000;
+        assert!(!follow_open(&opens, &mut seen_open, &rates, &mut seen_rate));
+        note_open(&opens);
+        assert!(follow_open(&opens, &mut seen_open, &rates, &mut seen_rate));
+        assert_eq!(seen_rate, 48_000);
+        assert!(!follow_rate(&rates, &mut seen_rate));
     }
 
     #[test]

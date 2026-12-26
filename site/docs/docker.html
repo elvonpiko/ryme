@@ -53,7 +53,7 @@
     <article class="prose" id="content">
       <h1>Docker</h1>
       <p class="lede">Pull the image and start. Friends still download the client from this site.</p>
-      <p>The image is <a href="https://github.com/elvonpiko/ryme/pkgs/container/ryme-server">ghcr.io/elvonpiko/ryme-server</a>. <code>0.1.48</code> is this release. It listens on UDP and TCP 1542, and it does not keep running as root. The invite stays in a volume. Open both protocols on the router and the cloud firewall. A TCP connection alone cannot show that UDP failed.</p>
+      <p>The image is <a href="https://github.com/elvonpiko/ryme/pkgs/container/ryme-server">ghcr.io/elvonpiko/ryme-server</a>. <code>0.1.49</code> is this release. It listens on UDP and TCP 1542, and it does not keep running as root. The invite stays in a volume. Open both protocols on the router and the cloud firewall. A TCP connection alone cannot show that UDP failed.</p>
       <h2>A public address</h2>
       <p>Use the machine’s IP, or a domain that points at it. Open <a href="/docs/reach">UDP and TCP 1542</a>, then:</p>
       <pre><code>mkdir ryme &amp;&amp; cd ryme
@@ -83,7 +83,7 @@ docker compose exec ryme ryme-server --ban 0123456789abcdef</code></pre>
       <pre><code>docker compose stop
 docker compose run --rm --service-ports ryme --new-invite
 docker compose up -d</code></pre>
-      <p>The <a href="https://github.com/elvonpiko/ryme/blob/v0.1.48/Dockerfile">Dockerfile</a> is the recipe the image uses. Anyone who can read <code>key.der</code> can pretend to be the server. Leave the volume on this machine.</p>
+      <p>The <a href="https://github.com/elvonpiko/ryme/blob/v0.1.49/Dockerfile">Dockerfile</a> is the recipe the image uses. Anyone who can read <code>key.der</code> can pretend to be the server. Leave the volume on this machine.</p>
     </article>
   </div>
   <footer>

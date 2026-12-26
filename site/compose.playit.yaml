@@ -2,7 +2,7 @@
 # PLAYIT_SECRET_KEY is the agent secret.
 services:
   ryme:
-    image: ghcr.io/elvonpiko/ryme-server:0.1.48
+    image: ghcr.io/elvonpiko/ryme-server:0.1.49
     restart: unless-stopped
     read_only: true
     security_opt:

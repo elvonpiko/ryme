@@ -3,9 +3,9 @@
 # stages the files this recipe installs and sets pkgver from the release.
 
 pkgname=ryme
-pkgver=0.1.49
+pkgver=0.1.50
 pkgrel=1
-pkgdesc='A quiet room for voices.'
+pkgdesc='Self-hosted voice chat for small groups.'
 arch=('x86_64')
 url='https://ryme.chat'
 license=('MIT')
@@ -36,4 +36,6 @@ package() {
   install -Dm644 "$startdir/ryme-48.png" "$pkgdir/usr/share/icons/hicolor/48x48/apps/ryme.png"
   install -Dm644 "$startdir/ryme-256.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/ryme.png"
   install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$startdir/THIRD_PARTY_LICENSES" "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_LICENSES"
+  install -Dm644 "$startdir/SpaceGrotesk-OFL.txt" "$pkgdir/usr/share/licenses/$pkgname/SpaceGrotesk-OFL.txt"
 }

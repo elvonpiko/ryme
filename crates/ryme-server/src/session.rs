@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -27,6 +27,10 @@ const VOICE_PER_LISTENER: usize = 256;
 const MAX_CONNECTIONS: usize = 64;
 /// Handshakes that have not finished yet. They must not take a seat.
 const MAX_HANDSHAKES: usize = 64;
+/// One address must not fill the server. A household NAT can still hold a
+/// small room.
+const MAX_PER_IP_CONNECTIONS: usize = 32;
+const MAX_PER_IP_HANDSHAKES: usize = 16;
 const CONTROL_PER_SECOND: u32 = 30;
 // A TCP read can deliver a backlog in one go. The outbound queue keeps the
 // newest frames of that burst. This cap only stops a flood.
@@ -38,6 +42,8 @@ const WRITE_WAIT: Duration = Duration::from_secs(15);
 
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 static HANDSHAKES: AtomicUsize = AtomicUsize::new(0);
+static PER_IP: LazyLock<Mutex<HashMap<IpAddr, (usize, usize)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone)]
 struct Pipes {
@@ -220,51 +226,99 @@ impl World {
     }
 }
 
+fn bump_ip(ip: IpAddr, handshake: bool, up: bool) -> bool {
+    let mut map = PER_IP.lock().unwrap_or_else(|poison| poison.into_inner());
+    let slot = map.entry(ip).or_insert((0, 0));
+    let count = if handshake { &mut slot.1 } else { &mut slot.0 };
+    if up {
+        let cap = if handshake {
+            MAX_PER_IP_HANDSHAKES
+        } else {
+            MAX_PER_IP_CONNECTIONS
+        };
+        if *count >= cap {
+            return false;
+        }
+        *count += 1;
+        true
+    } else {
+        *count = count.saturating_sub(1);
+        if slot.0 == 0 && slot.1 == 0 {
+            map.remove(&ip);
+        }
+        true
+    }
+}
+
 /// Take a connection slot. False when the server is already full.
-pub(crate) fn claim_connection() -> bool {
+pub(crate) fn claim_connection(ip: IpAddr) -> bool {
     let open = OPEN.fetch_add(1, Ordering::Relaxed);
     if open >= MAX_CONNECTIONS {
         OPEN.fetch_sub(1, Ordering::Relaxed);
-        false
-    } else {
-        true
+        return false;
     }
+    if !bump_ip(ip, false, true) {
+        OPEN.fetch_sub(1, Ordering::Relaxed);
+        return false;
+    }
+    true
 }
 
-pub(crate) fn release_connection() {
+pub(crate) fn release_connection(ip: IpAddr) {
     OPEN.fetch_sub(1, Ordering::Relaxed);
+    let _ = bump_ip(ip, false, false);
 }
 
 /// A TCP handshake that has not finished. False when too many are already open.
-pub(crate) fn claim_handshake() -> bool {
+pub(crate) fn claim_handshake(ip: IpAddr) -> bool {
     let open = HANDSHAKES.fetch_add(1, Ordering::Relaxed);
     if open >= MAX_HANDSHAKES {
         HANDSHAKES.fetch_sub(1, Ordering::Relaxed);
-        false
-    } else {
-        true
+        return false;
     }
+    if !bump_ip(ip, true, true) {
+        HANDSHAKES.fetch_sub(1, Ordering::Relaxed);
+        return false;
+    }
+    true
 }
 
-pub(crate) fn release_handshake() {
+pub(crate) fn release_handshake(ip: IpAddr) {
     HANDSHAKES.fetch_sub(1, Ordering::Relaxed);
+    let _ = bump_ip(ip, true, false);
 }
 
 /// Holds a handshake slot until this is dropped, including when the task panics.
-pub(crate) struct HandshakeSeat;
+pub(crate) struct HandshakeSeat {
+    ip: IpAddr,
+}
+
+impl HandshakeSeat {
+    pub(crate) fn hold(ip: IpAddr) -> Self {
+        Self { ip }
+    }
+}
 
 impl Drop for HandshakeSeat {
     fn drop(&mut self) {
-        release_handshake();
+        release_handshake(self.ip);
     }
 }
 
 /// Holds a connection seat until this is dropped, including when the task panics.
-pub(crate) struct ConnectionSeat;
+pub(crate) struct ConnectionSeat {
+    ip: IpAddr,
+}
+
+impl ConnectionSeat {
+    pub(crate) fn hold(ip: IpAddr) -> Self {
+        Self { ip }
+    }
+}
 
 impl Drop for ConnectionSeat {
     fn drop(&mut self) {
-        release_connection();
+        release_connection(self.ip);
     }
 }
 
@@ -329,7 +383,9 @@ pub async fn run(conn: quinn::Connection, world: Arc<Mutex<World>>) {
                 match datagram {
                     Ok(packet) => {
                         if user_id.is_none() && ryme_proto::decode_probe(&packet).is_some() {
-                            let _ = conn.send_datagram(packet);
+                            if pace.allow(true) {
+                                let _ = conn.send_datagram(packet);
+                            }
                             continue;
                         }
                         // A burst over the cap is discarded. Hanging up here is
@@ -907,6 +963,39 @@ mod tests {
         assert!(status.contains("people=0"));
         assert!(status.contains("locked=false"));
         assert!(!status.contains("ticket"));
+    }
+
+    #[test]
+    fn one_address_cannot_take_every_handshake() {
+        let ip = "203.0.113.9".parse().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_PER_IP_HANDSHAKES {
+            assert!(claim_handshake(ip));
+            held.push(HandshakeSeat::hold(ip));
+        }
+        assert!(!claim_handshake(ip));
+        drop(held);
+        assert!(claim_handshake(ip));
+        release_handshake(ip);
+    }
+
+    #[test]
+    fn one_address_cannot_take_every_connection() {
+        let home = "203.0.113.10".parse().unwrap();
+        let other = "203.0.113.11".parse().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_PER_IP_CONNECTIONS {
+            assert!(claim_connection(home));
+            held.push(home);
+        }
+        assert!(!claim_connection(home));
+        assert!(claim_connection(other));
+        release_connection(other);
+        for ip in held {
+            release_connection(ip);
+        }
+        assert!(claim_connection(home));
+        release_connection(home);
     }
 
     #[test]

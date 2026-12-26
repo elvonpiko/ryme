@@ -1,7 +1,11 @@
 [package]
 name = "ryme"
-version = "0.1.49"
+version = "0.1.50"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/elvonpiko/ryme"
+homepage = "https://ryme.chat"
+description = "Self-hosted voice chat for small groups"
 
 [dependencies]
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }

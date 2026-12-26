@@ -3,6 +3,9 @@ name = "ryme-proto"
 version = "0.1.0"
 edition = "2021"
 description = "Wire format for ryme voice, control, and invites"
+license = "MIT"
+repository = "https://github.com/elvonpiko/ryme"
+homepage = "https://ryme.chat"
 
 [dependencies]
 postcard = { version = "1", features = ["use-std"] }

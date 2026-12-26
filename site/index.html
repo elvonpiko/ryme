@@ -29,7 +29,7 @@
   "applicationCategory": "CommunicationApplication",
   "operatingSystem": "Windows, macOS, Linux",
   "description": "Self-hosted voice for a few people. No accounts. One invite. Opus over QUIC, with TLS on the same TCP port when UDP does not answer.",
-  "softwareVersion": "0.1.49",
+  "softwareVersion": "0.1.50",
   "offers": {
     "@type": "Offer",
     "price": "0",
@@ -254,6 +254,12 @@ h1 {
   aspect-ratio: 384 / 290;
   container-type: inline-size;
   position: relative;
+}
+.shot {
+  display: block;
+  width: 100%;
+  height: auto;
+  filter: drop-shadow(0 24px 40px rgba(0, 0, 0, 0.35));
 }
 .card {
   position: absolute;
@@ -567,8 +573,9 @@ footer a:hover { color: #e7e8eb; }
   .t2 { display: none; }
   .bench th, .bench td { padding: 14px 16px; }
   .bench td { font-size: 22px; }
-  .nav-links { gap: 14px; }
+  .nav-links { gap: 12px; }
   .nav-links a.quiet { display: none; }
+  .nav-links a:not(.star) { display: none; }
   .moon { right: -30px; top: 48px; opacity: 0.1; }
   h2 { font-size: 28px; }
   section { padding: 8px 0 56px; }
@@ -646,31 +653,7 @@ footer a:hover { color: #e7e8eb; }
       <p class="get" id="invite-copy-row" hidden><button class="pill line" type="button" id="copy-invite">Copy invite</button></p>
     </div>
     <div class="card-fit">
-    <div class="card">
-      <svg class="shape" viewBox="0 0 384 290" aria-hidden="true">
-        <path fill="#0b0c0e" stroke="#4a4e57" stroke-width="1.5" d="M 2 34 C 2 14 16 2 38 2 L 382 2 L 382 266 L 374 272 L 380 278 L 372 284 L 376 288 L 2 288 L 2 34 Z"/>
-      </svg>
-      <i class="speck" style="left:104px;top:20px;opacity:.45"></i>
-      <i class="speck" style="left:168px;top:30px;opacity:.55"></i>
-      <i class="speck" style="left:214px;top:16px;opacity:.75"></i>
-      <i class="speck" style="left:246px;top:38px;opacity:.35"></i>
-      <div class="card-top">
-        <div class="card-brand">
-          <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
-          ryme
-        </div>
-        <div class="win-btns"><span>−</span><span>×</span></div>
-      </div>
-      <div class="card-body">
-        <p class="room-name">Room 1</p>
-        <p class="room-status">Mic live · 3 in channel</p>
-        <div class="people">
-          <div class="person speaking"><span>M</span>Mara</div>
-          <div class="person"><span>N</span>Ned</div>
-          <div class="person muted"><span>A</span>Ada · muted</div>
-        </div>
-      </div>
-    </div>
+      <img class="shot" src="app.png" width="384" height="290" alt="Ryme after connecting, showing Room 1 and Room 2 before a click">
     </div>
   </header>
 
@@ -683,7 +666,7 @@ footer a:hover { color: #e7e8eb; }
       </div>
       <div>
         <h3>02 · The link is the key</h3>
-        <p>The first start prints one <code>https://ryme.chat/#…</code> invite. It pins the server’s certificate. You run that server, so the call is not handed to a relay. Click it, or paste it. There is no account and no certificate wizard.</p>
+        <p>The first start prints one <code>https://ryme.chat/#…</code> invite. It pins the server’s certificate. You run that server, so the call is not handed to a relay. Encryption ends at that server. People in the room are not end-to-end encrypted to each other. Click the invite, or paste it, then pick a room. There is no account and no certificate wizard.</p>
       </div>
       <div>
         <h3>03 · Built to stay small</h3>
@@ -705,46 +688,23 @@ footer a:hover { color: #e7e8eb; }
       </div>
       <div>
         <h3>Ryme</h3>
-        <p>One server binary. One native client. Open the link and talk.</p>
+        <p>One server binary. One native client. Open the link, pick a room, and talk.</p>
       </div>
     </div>
   </section>
 
   <section id="call">
     <p class="kicker">The call</p>
-    <h2>Same speech, mouth to ear.</h2>
-    <p class="section-copy">One talker, one listener, default settings. On a local call the quality is about the same. Ryme gets there sooner. On a rough path, Ryme keeps the speech.</p>
-    <div class="bench">
-      <table>
-        <thead>
-          <tr>
-            <th>Delay</th>
-            <th class="n">Ryme</th>
-            <th class="n">Mumble</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <th>Local call</th>
-            <td>116 ms</td>
-            <td>157 ms</td>
-          </tr>
-          <tr>
-            <th>Rough path</th>
-            <td>196 ms</td>
-            <td>478 ms</td>
-          </tr>
-        </tbody>
-      </table>
-      <p class="fine">Median of repeated live calls on the same speech clip. The rough path adds 25 ms of delay, 8 ms of jitter, and 1% loss. On that path Mumble also dropped parts of the speech. Ryme did not.</p>
-    </div>
+    <h2>Speech stays with the talker.</h2>
+    <p class="section-copy">Voice is 48 kHz Opus. A late packet is skipped instead of played behind the conversation. Soften noise uses RNNoise on this computer. Mute, deafen, push-to-talk, and text chat are on the same card.</p>
+    <p class="fine">The automated call test sends one talker to one listener over a path with 25 ms of delay, 8 ms of jitter, and 2% loss, then checks that the heard speech still matches what was said.</p>
   </section>
 
   <section id="clients">
     <span class="twinkle t4" aria-hidden="true"></span>
     <p class="kicker">Download</p>
     <h2>The client for this computer.</h2>
-    <p class="section-copy">Windows, Mac, and Linux. Phones and tablets are not supported. This release is 0.1.49.</p>
+    <p class="section-copy">Windows, Mac, and Linux. Phones and tablets are not supported. This release is 0.1.50, an early beta. The client and the server have to be the same version.</p>
     <p class="get"><a class="pill fill" id="your-dl" href="/docs/clients">Download for this computer</a></p>
     <p class="quiet-line" id="dl-note"></p>
     <div class="platforms">

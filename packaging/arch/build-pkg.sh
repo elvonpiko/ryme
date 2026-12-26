@@ -35,6 +35,8 @@ install -m 0644 "$root/packaging/linux/ryme.desktop" "$stage/ryme.desktop"
 install -m 0644 "$root/packaging/icon/ryme-48.png" "$stage/ryme-48.png"
 install -m 0644 "$icon" "$stage/ryme-256.png"
 install -m 0644 "$root/LICENSE" "$stage/LICENSE"
+install -m 0644 "$root/THIRD_PARTY_LICENSES" "$stage/THIRD_PARTY_LICENSES"
+install -m 0644 "$root/fonts/SpaceGrotesk-OFL.txt" "$stage/SpaceGrotesk-OFL.txt"
 install -m 0644 "$root/packaging/arch/ryme.install" "$stage/ryme.install"
 
 (

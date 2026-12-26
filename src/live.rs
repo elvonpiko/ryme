@@ -286,19 +286,13 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
             guard.ticket_server = parse_invite(&saved.invite)
                 .map(|parsed| parsed.fingerprint)
                 .unwrap_or([0; 32]);
-            if saved.channel.is_empty() {
-                guard.aim = Aim::Outside;
-            } else {
-                guard.aim = Aim::Room(saved.channel.clone());
-            }
+            // Opening the client reconnects to the server, then waits for a
+            // room click. A saved room is not entered on its own.
+            guard.aim = Aim::Outside;
+            guard.resume_channel.clear();
         }
         if saved.resume && staged.is_none() {
             resuming = true;
-            let mut guard = slot.lock().unwrap();
-            if let Aim::Room(name) = &guard.aim {
-                guard.resume_channel = name.clone();
-            }
-            drop(guard);
             begin(ui, &slot, rt, &notices, false, 0);
         }
     } else if let Some(switches) = local::load_switches() {
@@ -325,9 +319,8 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
             if let Some(ui) = ui_weak.upgrade() {
                 {
                     let mut guard = slot.lock().unwrap();
-                    if matches!(guard.aim, Aim::Outside) {
-                        guard.aim = Aim::Room("Room 1".into());
-                    }
+                    guard.aim = Aim::Outside;
+                    guard.resume_channel.clear();
                 }
                 begin(&ui, &slot, &rt, &notices, false, 0);
             }
@@ -754,7 +747,7 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
                         guard.resume_channel.clear();
                         guard.resume_secret = [0; 32];
                         guard.ticket_server = [0; 32];
-                        guard.aim = Aim::Room("Room 1".into());
+                        guard.aim = Aim::Outside;
                         (guard.denoise, guard.muted, guard.deaf, guard.ptt)
                     };
                     local::store(&Saved {
@@ -1147,7 +1140,6 @@ fn begin(
                     guard.resume_channel.clear();
                     guard.pending_channel = None;
                 };
-                let pending = !intent::admits(&slot.lock().unwrap().aim, &live.channel);
                 if muted {
                     live.link.mute(true);
                 }
@@ -1170,6 +1162,10 @@ fn begin(
                     ptt,
                     ticket,
                 );
+                if live.channel.is_empty() {
+                    slot.lock().unwrap().aim = Aim::Outside;
+                }
+                let pending = !intent::admits(&slot.lock().unwrap().aim, &live.channel);
                 let mut room = Room::new(live.me, live.channel.clone(), live.members, live.rooms);
                 if live.channel.is_empty() {
                     room.in_channel = false;
@@ -1589,7 +1585,7 @@ fn open_invite(
                 guard.resume_channel.clear();
                 guard.resume_secret = [0; 32];
                 guard.ticket_server = [0; 32];
-                guard.aim = Aim::Room("Room 1".into());
+                guard.aim = Aim::Outside;
                 drop(guard);
                 begin(ui, slot, rt, notices, false, 0);
             }
@@ -1793,6 +1789,9 @@ fn show(
         if entered {
             ui.set_toast("".into());
             ui.set_chat_dot(false);
+        }
+        if !room.in_channel && ui.get_panel() != 2 && ui.get_panel() != 3 {
+            ui.set_panel(1);
         }
         if fresh && ui.get_panel() != 2 {
             ui.set_chat_dot(true);
@@ -2098,12 +2097,15 @@ fn pursue(
 mod tests {
     use std::time::Duration;
 
+    use std::collections::HashMap;
+
     use super::{
-        arrival, chat_body, explain, first_link, next_try, pace, ping_label, place_label, Arrival,
-        Room, AGAIN_WAIT, ATTEMPTS, PING_STALE, QUIET_WAIT,
+        arrival, channels, chat_body, explain, first_link, next_try, pace, ping_label, place,
+        place_label, Arrival, Room, AGAIN_WAIT, ATTEMPTS, PING_STALE, QUIET_WAIT,
     };
     use ryme_proto::Invite;
     use ryme_server::{Event, LinkError};
+    use slint::Model;
 
     #[test]
     fn a_rejected_switch_leaves_the_confirmed_room_live() {
@@ -2114,6 +2116,51 @@ mod tests {
             &crate::intent::Aim::Outside,
             "Stage"
         ));
+    }
+
+    #[test]
+    fn a_fresh_connect_stays_outside_until_a_room_is_picked() {
+        assert!(!crate::intent::admits(
+            &crate::intent::Aim::Outside,
+            "Lobby"
+        ));
+        assert!(!crate::intent::admits(
+            &crate::intent::Aim::Outside,
+            "Room 1"
+        ));
+        let picked = crate::intent::Aim::Room("Lobby".into());
+        assert!(crate::intent::admits(&picked, "Lobby"));
+        assert!(!crate::intent::admits(&picked, "Room 1"));
+    }
+
+    #[test]
+    fn a_room_list_is_shown_even_when_nobody_has_joined_yet() {
+        let room = Room {
+            me: 0,
+            channel: String::new(),
+            members: Vec::new(),
+            rooms: vec!["Lobby".into()],
+            lines: Vec::new(),
+            in_channel: false,
+            speaking: HashMap::new(),
+        };
+        assert_eq!(place(&room), -1);
+        let listed = channels(&room);
+        assert_eq!(listed.row_count(), 1);
+        assert_eq!(listed.row_data(0).unwrap().name, "Lobby");
+        let one = Room {
+            me: 0,
+            channel: String::new(),
+            members: Vec::new(),
+            rooms: vec!["Room 1".into()],
+            lines: Vec::new(),
+            in_channel: false,
+            speaking: HashMap::new(),
+        };
+        let listed = channels(&one);
+        assert_eq!(listed.row_count(), 1);
+        assert_eq!(listed.row_data(0).unwrap().name, "Room 1");
+        assert_eq!(place(&one), -1);
     }
 
     #[test]

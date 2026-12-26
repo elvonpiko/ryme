@@ -54,6 +54,9 @@ pub fn check() -> Found {
         Ok(release) => release,
         Err(_) => return Found::Failed("Could not check for an update.".into()),
     };
+    if !strict_tag(&release.tag) {
+        return Found::Failed("Could not check for an update.".into());
+    }
     if !is_newer(&release.tag, CURRENT) {
         return Found::Current;
     }
@@ -91,6 +94,7 @@ pub fn check() -> Found {
         return Found::Failed("The update was not signed.".into());
     }
     let Ok(sig_text) = fs::read_to_string(&sig_path) else {
+        let _ = fs::remove_file(&path);
         return Found::Failed("The update was not signed.".into());
     };
     let Some(signature) = decode_hex(sig_text.trim()) else {
@@ -98,6 +102,15 @@ pub fn check() -> Found {
         return Found::Failed("The update was not signed.".into());
     };
     if !ryme_server::verify_sums(sums.as_bytes(), &signature) {
+        let _ = fs::remove_file(&path);
+        return Found::Failed("The update was not signed.".into());
+    }
+    let Some(signed) = signed_release(&sums) else {
+        let _ = fs::remove_file(&path);
+        return Found::Failed("The update was not signed.".into());
+    };
+    let tag = release.tag.trim().trim_start_matches('v');
+    if signed != tag || !is_newer(signed, CURRENT) {
         let _ = fs::remove_file(&path);
         return Found::Failed("The update was not signed.".into());
     }
@@ -112,7 +125,7 @@ pub fn check() -> Found {
         let _ = fs::remove_file(&path);
         return Found::Failed("The update did not match.".into());
     }
-    let version = release.tag.trim().trim_start_matches('v').to_string();
+    let version = signed.to_string();
     let Ok(mut guard) = READY.lock() else {
         return Found::Failed("Could not save the update.".into());
     };
@@ -510,6 +523,34 @@ fn nibble(byte: u8) -> Option<u8> {
     }
 }
 
+fn signed_release(sums: &str) -> Option<&str> {
+    for line in sums.lines() {
+        if let Some(version) = line.strip_prefix("# ryme-release ") {
+            let version = version.trim();
+            let version = version.strip_prefix('v').unwrap_or(version);
+            if strict_tag(version) {
+                return Some(version);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn strict_tag(value: &str) -> bool {
+    let value = value.trim();
+    let value = value.strip_prefix('v').unwrap_or(value);
+    let mut parts = value.split('.');
+    let ok = |part: Option<&str>| {
+        part.is_some_and(|part| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part == "0" || !part.starts_with('0'))
+        })
+    };
+    ok(parts.next()) && ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
+}
+
 fn sum_for<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
     for line in sums.lines() {
         let mut parts = line.split_whitespace();
@@ -551,7 +592,10 @@ impl Ready {
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed, app_bundle, arch_like_release, decode_hex, is_newer, save_limited, sum_for};
+    use super::{
+        allowed, app_bundle, arch_like_release, decode_hex, is_newer, save_limited, signed_release,
+        strict_tag, sum_for,
+    };
     use std::io::Cursor;
     use std::path::Path;
 
@@ -565,9 +609,24 @@ mod tests {
 
     #[test]
     fn sums_match_the_release_file() {
-        let sums = "abc  ryme-amd64.deb\ndef  Ryme-Setup-x64.exe\n";
+        let sums = "# ryme-release 0.1.50\nabc  ryme-amd64.deb\ndef  Ryme-Setup-x64.exe\n";
         assert_eq!(sum_for(sums, "Ryme-Setup-x64.exe"), Some("def"));
         assert_eq!(sum_for(sums, "missing"), None);
+    }
+
+    #[test]
+    fn a_signed_release_line_names_the_version() {
+        let sums = "# ryme-release 0.1.50\nabc  ryme-amd64.deb\n";
+        assert_eq!(signed_release(sums), Some("0.1.50"));
+        assert_eq!(signed_release("abc  ryme-amd64.deb\n"), None);
+        assert_eq!(signed_release("# ryme-release latest\n"), None);
+        assert_eq!(signed_release("# ryme-release v0.1.50\n"), Some("0.1.50"));
+        assert!(strict_tag("v0.1.50"));
+        assert!(strict_tag("0.1.50"));
+        assert!(!strict_tag("0.1"));
+        assert!(!strict_tag("0.1.50-beta"));
+        assert!(!strict_tag("00.01.50"));
+        assert!(!strict_tag("vv0.1.50"));
     }
 
     #[test]

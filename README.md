@@ -4,21 +4,19 @@
 
 # ryme
 
-A quiet room for voices. Self-hosted voice chat for friends. One person runs the server. Everyone else installs the client and opens the invite.
+Self-hosted voice chat for small groups. One person runs the server. Everyone else installs the client and opens the invite.
 
 [ryme.chat](https://ryme.chat)
 
-0.1.49 is this release. The client offers an update when the tag matches.
+0.1.50 is this release. The client offers an update when the tag matches. This is an early beta.
 
 ## Where this is
 
-The next tag is a small invited beta: admission is checked, the microphone starts in a known state, and the limits below are written down. It is not a public beta.
-
-A public beta needs a clean-machine install, an update of an already-running app, and audio tried on ordinary headsets, Bluetooth, and laptop speakers. A broad launch needs a new person to download, join, and recover without help, and the website to show that same path. None of those are claimed yet.
+Admission is checked, the microphone starts in a known state, and the limits below are written down. Headset unplug, Bluetooth, sleep and wake, and a clean-machine install still need a person at the machine.
 
 ## Privacy
 
-The connection is encrypted to the server. The server ends that encryption and forwards the encoded audio. People in the room are not end-to-end encrypted to each other. The server does not mix or record the call. It logs its own startup and connection failures.
+The connection is encrypted to the server. The server ends that encryption and forwards the encoded audio. People in the room are not end-to-end encrypted to each other. The server does not mix or record the call. It logs startup, each admitted name and card, and connection failures. Those lines stay in the server's own log.
 
 The invite pins the server and carries a separate admission token. `--new-invite` retires that token and leaves the certificate in place. `--drop <id>` disconnects one session. `--lock` refuses new people; someone already in can reconnect, and `--unlock` opens the room. `--ban <card>` refuses that card until `--unban`. Those commands run on the machine that has the server's data directory. The host key stays there. Everyone with the invite is equal. There are no roles.
 
@@ -32,13 +30,13 @@ The invite pins the server and carries a separate admission token. `--new-invite
 
 ## Security
 
-See [SECURITY.md](SECURITY.md). The license is MIT. See [LICENSE](LICENSE).
+See [SECURITY.md](SECURITY.md). The license is MIT. See [LICENSE](LICENSE). Distributed client builds use Slint under the royalty-free desktop license, with attribution. Third-party notices are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
 ## Server
 
 Written in Rust. On Linux, including a Raspberry Pi.
 
-The short start is the image [ghcr.io/elvonpiko/ryme-server](https://github.com/elvonpiko/ryme/pkgs/container/ryme-server), tagged with the release. Or install the binary and run it:
+The short start is the image [ghcr.io/elvonpiko/ryme-server](https://github.com/elvonpiko/ryme/pkgs/container/ryme-server), tagged with the release. Or install the binary and run it. Without `sudo`, the installer puts `ryme-server` in `~/.local/bin`:
 
 ```sh
 curl -fsSL https://ryme.chat/install | bash
@@ -52,6 +50,6 @@ The [latest release](https://github.com/elvonpiko/ryme/releases/latest) has a Wi
 
 ## Contributing
 
-Issues and pull requests are welcome. Keep a change small.
+Issues and pull requests are welcome. Keep a change small. See [CHANGELOG.md](CHANGELOG.md). Linux needs `libfontconfig1-dev libxkbcommon-dev libxcb1-dev libasound2-dev`, a C compiler, and CMake, or `OPUS_LIB_DIR` for a system libopus.
 
 The card is `ui/app.slint`. The server is the `ryme-server` crate. `cargo test -p ryme-proto -p ryme-server` checks the protocol and the server. `cargo test -p ryme` checks the client. Set `RYME_SOUND=1` to also open the default sound device.

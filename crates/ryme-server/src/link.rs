@@ -415,13 +415,10 @@ pub async fn connect_tcp_invite(
     Err(last)
 }
 
-/// If the saved room is gone, enter the first room the server actually has.
-fn room_on_server(wanted: String, rooms: &[String]) -> String {
-    if rooms.iter().any(|room| room == &wanted) {
-        wanted
-    } else {
-        rooms.first().cloned().unwrap_or(wanted)
-    }
+/// A reconnect may ask for a room. If that name is gone, stay outside and
+/// let the client pick again instead of entering a different room.
+fn room_on_server(wanted: String, rooms: &[String]) -> Option<String> {
+    rooms.iter().any(|room| room == &wanted).then_some(wanted)
 }
 
 /// `room` is the channel to enter with the hello. `None` stays connected and
@@ -684,8 +681,8 @@ async fn finish_quic(
         _ => return Err(LinkError::Unreachable),
     };
 
-    let (channel, members, rooms) = if let Some(room) = room {
-        let room = room_on_server(room, &welcome_rooms);
+    let (channel, members, rooms) = if let Some(room) = room.and_then(|room| room_on_server(room, &welcome_rooms))
+    {
         write_msg(&mut send, &ClientMsg::Join { channel: room }).await?;
         match read_msg(&mut recv, &mut buf).await? {
             ServerMsg::Joined {
@@ -774,8 +771,8 @@ async fn finish_tcp(
         ServerMsg::Reject { reason } => return Err(LinkError::Rejected(reason)),
         _ => return Err(LinkError::Unreachable),
     };
-    let (channel, members, rooms) = if let Some(room) = room {
-        let room = room_on_server(room, &welcome_rooms);
+    let (channel, members, rooms) = if let Some(room) = room.and_then(|room| room_on_server(room, &welcome_rooms))
+    {
         write_control(&mut write, &ClientMsg::Join { channel: room }).await?;
         match read_control(&mut read, &mut acc).await? {
             ServerMsg::Joined {
@@ -1707,6 +1704,42 @@ mod tests {
 
     fn invite(port: u16, fingerprint: [u8; 32], pass: [u8; 32]) -> String {
         crate::identity::invite_url("127.0.0.1", port, &fingerprint, &pass)
+    }
+
+    #[tokio::test]
+    async fn connect_without_a_room_lists_rooms_and_stays_outside() {
+        let (port, fingerprint, pass, _task) = up().await;
+        let url = invite(port, fingerprint, pass);
+        let mut live = connect_room(&url, "Mara", 1, [0; 32], None)
+            .await
+            .unwrap();
+        assert!(live.channel.is_empty());
+        assert!(live.members.is_empty());
+        assert_eq!(live.rooms, vec!["Lobby".to_string()]);
+        live.link.join("Lobby");
+        let joined = tokio::time::timeout(Duration::from_secs(2), live.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match joined {
+            Event::Joined { channel, rooms, .. } => {
+                assert_eq!(channel, "Lobby");
+                assert_eq!(rooms, vec!["Lobby".to_string()]);
+            }
+            other => panic!("expected a join after the room click, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_saved_room_stays_outside() {
+        let (port, fingerprint, pass, _task) = up().await;
+        let url = invite(port, fingerprint, pass);
+        let live = connect_room(&url, "Mara", 1, [0; 32], Some("Room 1"))
+            .await
+            .unwrap();
+        assert!(live.channel.is_empty());
+        assert!(live.members.is_empty());
+        assert_eq!(live.rooms, vec!["Lobby".to_string()]);
     }
 
     #[tokio::test]

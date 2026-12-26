@@ -113,6 +113,9 @@ jobs:
           $ver = "${{ github.ref_name }}".TrimStart("v")
           New-Item -ItemType Directory -Force -Path packaging\windows\stage | Out-Null
           Copy-Item target\${{ matrix.target }}\release\ryme.exe packaging\windows\stage\ryme.exe
+          Copy-Item LICENSE packaging\windows\stage\LICENSE
+          Copy-Item THIRD_PARTY_LICENSES packaging\windows\stage\THIRD_PARTY_LICENSES
+          Copy-Item fonts\SpaceGrotesk-OFL.txt packaging\windows\stage\SpaceGrotesk-OFL.txt
           curl.exe -fsSL -o packaging\windows\stage\vc_redist.x64.exe https://aka.ms/vs/17/release/vc_redist.x64.exe
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
@@ -228,7 +231,10 @@ jobs:
       - name: checksums
         run: |
           cd dist
-          sha256sum * > SHA256SUMS
+          {
+            echo "# ryme-release ${GITHUB_REF_NAME#v}"
+            sha256sum *
+          } > SHA256SUMS
       - uses: dtolnay/rust-toolchain@stable
       - name: sign checksums
         env:

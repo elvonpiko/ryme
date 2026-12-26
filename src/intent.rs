@@ -39,6 +39,8 @@ mod tests {
         assert!(!admits(&stage, ""));
         assert!(admits(&stage, "Stage"));
         assert!(admits(&lobby, "Lobby"));
+        assert!(!admits(&Aim::Room("Room 1".into()), "Lobby"));
+        assert!(!admits(&Aim::Outside, "Room 1"));
     }
 
     #[test]

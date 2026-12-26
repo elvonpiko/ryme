@@ -106,11 +106,11 @@ impl Server {
                     }
                     // The seat is taken only after the handshake. A stalled
                     // handshake must not fill the server.
-                    if !session::claim_handshake() {
+                    if !session::claim_handshake(peer.ip()) {
                         tracing::info!(%peer, "connection refused, too many handshakes");
                         continue;
                     }
-                    let handshake = session::HandshakeSeat;
+                    let handshake = session::HandshakeSeat::hold(peer.ip());
                     let world = Arc::clone(&self.world);
                     tokio::spawn(async move {
                         let result =
@@ -120,11 +120,11 @@ impl Server {
                             tracing::info!(%peer, "handshake rejected");
                             return;
                         };
-                        if !session::claim_connection() {
+                        if !session::claim_connection(peer.ip()) {
                             tracing::info!(%peer, "connection refused, server is full");
                             return;
                         }
-                        let _seat = session::ConnectionSeat;
+                        let _seat = session::ConnectionSeat::hold(peer.ip());
                         session::run(conn, world).await;
                     });
                 }
@@ -132,11 +132,11 @@ impl Server {
                     let Ok((stream, peer)) = accepted else { continue };
                     // The seat is taken only after the handshake. Idle sockets
                     // must not fill the server, and too many of them are refused.
-                    if !session::claim_handshake() {
+                    if !session::claim_handshake(peer.ip()) {
                         tracing::info!(%peer, "connection refused, too many handshakes");
                         continue;
                     }
-                    let seat = session::HandshakeSeat;
+                    let seat = session::HandshakeSeat::hold(peer.ip());
                     let world = Arc::clone(&self.world);
                     let acceptor = acceptor.clone();
                     tokio::spawn(async move {
@@ -152,11 +152,11 @@ impl Server {
                         drop(seat);
                         match finished {
                             Ok(tls) => {
-                                if !session::claim_connection() {
+                                if !session::claim_connection(peer.ip()) {
                                     tracing::info!(%peer, "connection refused, server is full");
                                     return;
                                 }
-                                let _seat = session::ConnectionSeat;
+                                let _seat = session::ConnectionSeat::hold(peer.ip());
                                 session::run_tcp(peer, tls, world).await;
                             }
                             Err(()) => tracing::info!(%peer, "tcp handshake rejected"),

@@ -1,0 +1,24 @@
+[Unit]
+Description=Ryme voice server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ryme
+Group=ryme
+Environment=RYME_DATA=/var/lib/ryme
+Environment=RYME_PUBLIC=203.0.113.4:1542
+ExecStart=/usr/local/bin/ryme-server
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ryme
+AmbientCapabilities=
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

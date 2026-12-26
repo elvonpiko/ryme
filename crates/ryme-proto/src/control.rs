@@ -156,6 +156,18 @@ pub fn normalize_client(msg: ClientMsg) -> Result<ClientMsg, ProtoError> {
 
 pub fn normalize_server(msg: ServerMsg) -> Result<ServerMsg, ProtoError> {
     Ok(match msg {
+        ServerMsg::Welcome {
+            user_id,
+            resume,
+            rooms,
+        } => ServerMsg::Welcome {
+            user_id,
+            resume,
+            rooms: rooms
+                .into_iter()
+                .map(|room| clean_label(&room, MAX_CHANNEL))
+                .collect::<Result<Vec<_>, _>>()?,
+        },
         ServerMsg::Reject { reason } => ServerMsg::Reject {
             reason: clean_label(&reason, MAX_CHAT)?,
         },
@@ -165,7 +177,18 @@ pub fn normalize_server(msg: ServerMsg) -> Result<ServerMsg, ProtoError> {
             rooms,
         } => ServerMsg::Joined {
             channel: clean_label(&channel, MAX_CHANNEL)?,
-            members,
+            members: {
+                if members.len() > 32 {
+                    return Err(ProtoError::Invalid);
+                }
+                members
+                    .into_iter()
+                    .map(|mut member| {
+                        member.name = clean_name(&member.name)?;
+                        Ok(member)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            },
             rooms: rooms
                 .into_iter()
                 .map(|room| clean_label(&room, MAX_CHANNEL))
@@ -252,5 +275,46 @@ mod tests {
                 resume: [0; 32],
             }
         );
+    }
+
+    #[test]
+    fn welcome_rejects_a_blank_room_name() {
+        let err = normalize_server(ServerMsg::Welcome {
+            user_id: 1,
+            resume: [0; 32],
+            rooms: vec!["  ".into()],
+        })
+        .unwrap_err();
+        assert_eq!(err, ProtoError::Invalid);
+        let cleaned = normalize_server(ServerMsg::Welcome {
+            user_id: 1,
+            resume: [0; 32],
+            rooms: vec![" Room 1 ".into()],
+        })
+        .unwrap();
+        assert_eq!(
+            cleaned,
+            ServerMsg::Welcome {
+                user_id: 1,
+                resume: [0; 32],
+                rooms: vec!["Room 1".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn joined_rejects_a_blank_member_name() {
+        let err = normalize_server(ServerMsg::Joined {
+            channel: "Lobby".into(),
+            members: vec![Member {
+                user_id: 1,
+                name: "   ".into(),
+                muted: false,
+                card: 1,
+            }],
+            rooms: vec!["Lobby".into()],
+        })
+        .unwrap_err();
+        assert_eq!(err, ProtoError::Invalid);
     }
 }

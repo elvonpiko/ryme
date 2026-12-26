@@ -102,16 +102,42 @@ pub(crate) fn update_dir() -> Option<PathBuf> {
 /// The card this install shows to one server. A different host sees a different
 /// value, so rooms on unrelated servers cannot be tied together by it.
 pub fn card_for(server: &[u8; 32]) -> u64 {
-    let mut mixed = card().wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    for (index, byte) in server.iter().enumerate() {
-        mixed ^= (*byte as u64).wrapping_shl(((index % 8) * 8) as u32);
-        mixed = mixed.wrapping_mul(0x100_0000_01B3);
-    }
+    let mut message = [0u8; 44];
+    message[..12].copy_from_slice(b"ryme-card-v1");
+    message[12..].copy_from_slice(server);
+    let digest = hmac_sha256(&card().to_le_bytes(), &message);
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    let mixed = u64::from_le_bytes(bytes);
     if mixed == 0 {
         1
     } else {
         mixed
     }
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for index in 0..64 {
+        ipad[index] ^= block[index];
+        opad[index] ^= block[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner);
+    outer.finalize().into()
 }
 
 pub fn card() -> u64 {
@@ -168,15 +194,7 @@ fn fill_random(bytes: &mut [u8]) {
             return;
         }
     }
-    let ticks = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1);
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = ticks
-            .rotate_left((index as u32) * 7)
-            .wrapping_add(index as u64) as u8;
-    }
+    panic!("operating system random failed");
 }
 
 pub fn load_levels(server: &[u8; 32]) -> HashMap<u64, Level> {
@@ -344,6 +362,32 @@ mod tests {
         assert!(saved.ptt);
         assert!(!saved.denoise);
         assert_eq!(saved.channel, "Ranked");
+    }
+
+    #[test]
+    fn a_server_card_is_not_the_global_card_and_changes_with_the_server() {
+        let home = [1u8; 32];
+        let other = [2u8; 32];
+        let first = super::card_for(&home);
+        let second = super::card_for(&other);
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        assert_ne!(first, second);
+        assert_eq!(first, super::card_for(&home));
+        assert_ne!(first, super::card());
+    }
+
+    #[test]
+    fn hmac_sha256_matches_the_known_answer() {
+        let digest = super::hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog");
+        assert_eq!(
+            digest,
+            [
+                0xf7, 0xbc, 0x83, 0xf4, 0x30, 0x53, 0x84, 0x24, 0xb1, 0x32, 0x98, 0xe6, 0xaa, 0x6f,
+                0xb1, 0x43, 0xef, 0x4d, 0x59, 0xa1, 0x49, 0x46, 0x17, 0x59, 0x97, 0x47, 0x9d, 0xbc,
+                0x2d, 0x1a, 0x3c, 0xd8,
+            ]
+        );
     }
 }
 

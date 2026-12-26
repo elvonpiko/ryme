@@ -1,0 +1,18 @@
+Ryme itself is MIT. See LICENSE.
+
+Distributed builds also include the following.
+
+Space Grotesk
+Copyright 2020 The Space Grotesk Project Authors
+SIL Open Font License 1.1
+See fonts/SpaceGrotesk-OFL.txt
+
+Slint
+The client window uses Slint. Distributed desktop builds use the
+Slint royalty-free license, with attribution to Slint.
+https://slint.dev
+
+Opus
+crates/opusic-sys wraps libopus.
+BSD-3-Clause, see crates/opusic-sys/opus/COPYING
+The wrapper is Boost Software License 1.0, see crates/opusic-sys/LICENSE

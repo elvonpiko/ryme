@@ -6,6 +6,7 @@ use ryme_proto::{voice_ok, ClientMsg, Member, ServerMsg};
 /// How long a verified member can re-enter a locked server after the connection
 /// drops. A kick, a ban, or an explicit logout removes the grant.
 const RECONNECT_GRANT: Duration = Duration::from_secs(30);
+const MAX_GRANTS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
@@ -245,12 +246,18 @@ impl Hub {
         let Some(user) = self.users.remove(&id) else {
             return Vec::new();
         };
+        let now = Instant::now();
+        self.grants.retain(|held| held.until > now);
         if grant && user.resume != [0; 32] {
             self.grants.push(Grant {
                 card: user.card,
                 resume: user.resume,
-                until: Instant::now() + RECONNECT_GRANT,
+                until: now + RECONNECT_GRANT,
             });
+            if self.grants.len() > MAX_GRANTS {
+                let extra = self.grants.len() - MAX_GRANTS;
+                self.grants.drain(..extra);
+            }
         } else {
             self.grants.retain(|held| {
                 !(held.card == user.card && crate::identity::same(&held.resume, &user.resume))
@@ -1346,5 +1353,17 @@ mod tests {
             .to_others
             .iter()
             .any(|(_, msg)| matches!(msg, ServerMsg::PeerJoined { muted: true, .. })));
+    }
+
+    #[test]
+    fn reconnect_grants_stay_bounded_across_disconnects() {
+        let mut hub = Hub::new([7; 32]);
+        for n in 0..300 {
+            let id = sign_in(&mut hub, "Mara", n as u64 + 1, [n as u8; 32])
+                .user_id
+                .unwrap();
+            hub.disconnect(id);
+        }
+        assert!(hub.grants.len() <= MAX_GRANTS);
     }
 }

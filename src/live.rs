@@ -326,7 +326,7 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
                 {
                     let mut guard = slot.lock().unwrap();
                     if matches!(guard.aim, Aim::Outside) {
-                        guard.aim = Aim::Room("Lobby".into());
+                        guard.aim = Aim::Room("Room 1".into());
                     }
                 }
                 begin(&ui, &slot, &rt, &notices, false, 0);
@@ -754,7 +754,7 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
                         guard.resume_channel.clear();
                         guard.resume_secret = [0; 32];
                         guard.ticket_server = [0; 32];
-                        guard.aim = Aim::Room("Lobby".into());
+                        guard.aim = Aim::Room("Room 1".into());
                         (guard.denoise, guard.muted, guard.deaf, guard.ptt)
                     };
                     local::store(&Saved {
@@ -1589,7 +1589,7 @@ fn open_invite(
                 guard.resume_channel.clear();
                 guard.resume_secret = [0; 32];
                 guard.ticket_server = [0; 32];
-                guard.aim = Aim::Room("Lobby".into());
+                guard.aim = Aim::Room("Room 1".into());
                 drop(guard);
                 begin(ui, slot, rt, notices, false, 0);
             }

@@ -50,6 +50,7 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
     }
+    prepare_rooms(&data)?;
     let identity = Identity::load_or_create(&data)?;
     let door = if rotate {
         tracing::info!(
@@ -61,8 +62,13 @@ async fn main() -> anyhow::Result<()> {
     };
     let host_addr = ryme_server::admin_addr(&data);
     let server = Server::bind_identity(addr, identity, door, Some(host_addr), Some(data.clone()))?;
-    for name in channels_from(&data)? {
-        server.allow(&name);
+    let rooms = channels_from(&data)?;
+    if data.join("room-list").exists() && !rooms.is_empty() {
+        server.replace_rooms(rooms);
+    } else {
+        for name in rooms {
+            server.allow(&name);
+        }
     }
     let (host, port) = published(addr);
     tracing::info!(
@@ -167,7 +173,21 @@ fn hex_of(bytes: &[u8]) -> String {
     out
 }
 
-/// One channel name per line in `<data>/channels`. Lobby is always open.
+/// A data directory that has never held a certificate is a fresh server.
+/// It starts with Room 1 and Room 2. The marker makes a later restart keep
+/// that list instead of putting Lobby back.
+fn prepare_rooms(dir: &Path) -> anyhow::Result<()> {
+    if dir.join("cert.der").exists() || dir.join("channels").exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("channels"), "Room 1\nRoom 2\n")?;
+    std::fs::write(dir.join("room-list"), "")?;
+    Ok(())
+}
+
+/// One channel name per line in `<data>/channels`. Without `room-list`,
+/// Lobby stays open and these names are extra rooms.
 fn channels_from(dir: &Path) -> anyhow::Result<Vec<String>> {
     let Ok(text) = std::fs::read_to_string(dir.join("channels")) else {
         return Ok(Vec::new());
@@ -204,6 +224,23 @@ mod tests {
             host_request(&["--status".into()]).unwrap().as_deref(),
             Some("status")
         );
+    }
+
+    #[test]
+    fn a_fresh_directory_starts_with_two_rooms() {
+        let dir = std::env::temp_dir().join(format!("ryme-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        prepare_rooms(&dir).unwrap();
+        assert_eq!(
+            channels_from(&dir).unwrap(),
+            vec!["Room 1".to_string(), "Room 2".to_string()]
+        );
+        assert!(dir.join("room-list").exists());
+        std::fs::write(dir.join("cert.der"), b"kept").unwrap();
+        std::fs::write(dir.join("channels"), "Night\n").unwrap();
+        prepare_rooms(&dir).unwrap();
+        assert_eq!(channels_from(&dir).unwrap(), vec!["Night".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

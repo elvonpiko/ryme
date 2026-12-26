@@ -131,6 +131,10 @@ impl World {
         self.hub.allow(name);
     }
 
+    fn replace_rooms(&mut self, rooms: Vec<String>) {
+        self.hub.replace_rooms(rooms);
+    }
+
     fn disconnect(&mut self, id: u32) {
         let notices = self.hub.disconnect(id);
         self.pipes.remove(&id);
@@ -722,6 +726,10 @@ pub(crate) fn world(pass: [u8; 32], data: Option<std::path::PathBuf>) -> Arc<Mut
 
 pub(crate) fn allow(world: &Mutex<World>, name: &str) {
     world.lock().expect("hub").allow(name);
+}
+
+pub(crate) fn replace_rooms(world: &Mutex<World>, rooms: Vec<String>) {
+    world.lock().expect("hub").replace_rooms(rooms);
 }
 
 pub(crate) fn note_published(world: &Mutex<World>, fingerprint: [u8; 32], host: String, port: u16) {

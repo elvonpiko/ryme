@@ -171,6 +171,11 @@ impl Server {
     pub fn allow(&self, name: &str) {
         session::allow(&self.world, name);
     }
+
+    /// Use this room list instead of the default Lobby.
+    pub fn replace_rooms(&self, rooms: Vec<String>) {
+        session::replace_rooms(&self.world, rooms);
+    }
 }
 
 fn listen(addr: SocketAddr, identity: &Identity) -> Result<quinn::Endpoint, ServerError> {

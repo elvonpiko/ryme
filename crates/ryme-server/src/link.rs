@@ -415,6 +415,15 @@ pub async fn connect_tcp_invite(
     Err(last)
 }
 
+/// If the saved room is gone, enter the first room the server actually has.
+fn room_on_server(wanted: String, rooms: &[String]) -> String {
+    if rooms.iter().any(|room| room == &wanted) {
+        wanted
+    } else {
+        rooms.first().cloned().unwrap_or(wanted)
+    }
+}
+
 /// `room` is the channel to enter with the hello. `None` stays connected and
 /// outside every room, so a restore cannot transmit in Lobby first.
 pub async fn connect_room(
@@ -676,6 +685,7 @@ async fn finish_quic(
     };
 
     let (channel, members, rooms) = if let Some(room) = room {
+        let room = room_on_server(room, &welcome_rooms);
         write_msg(&mut send, &ClientMsg::Join { channel: room }).await?;
         match read_msg(&mut recv, &mut buf).await? {
             ServerMsg::Joined {
@@ -765,6 +775,7 @@ async fn finish_tcp(
         _ => return Err(LinkError::Unreachable),
     };
     let (channel, members, rooms) = if let Some(room) = room {
+        let room = room_on_server(room, &welcome_rooms);
         write_control(&mut write, &ClientMsg::Join { channel: room }).await?;
         match read_control(&mut read, &mut acc).await? {
             ServerMsg::Joined {

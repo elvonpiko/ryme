@@ -62,7 +62,7 @@
 sudo RYME_DATA=/var/lib/ryme RYME_PUBLIC=203.0.113.4:1542 ryme-server</code></pre>
       <p>The log prints:</p>
       <pre><code>https://ryme.chat/#203.0.113.4/…</code></pre>
-      <p>That line is the invite. Port 1542 is left off it. Another port stays in the link, as in <code>https://ryme.chat/#voice.example:443/…</code>. Lobby is already open. Leave <code>RYME_PUBLIC</code> unset and the invite says <code>0.0.0.0</code>, which only this machine can use.</p>
+      <p>That line is the invite. Port 1542 is left off it. Another port stays in the link, as in <code>https://ryme.chat/#voice.example:443/…</code>. A new server opens Room 1 and Room 2. A server that was already running keeps the rooms it had. Leave <code>RYME_PUBLIC</code> unset and the invite says <code>0.0.0.0</code>, which only this machine can use.</p>
       <h2>Settings</h2>
       <ul>
         <li><code>RYME_BIND</code> — listen address. Default <code>0.0.0.0:1542</code>. UDP and TCP share that port.</li>
@@ -70,7 +70,7 @@ sudo RYME_DATA=/var/lib/ryme RYME_PUBLIC=203.0.113.4:1542 ryme-server</code></pr
         <li><code>RYME_DATA</code> — certificate, admission token, and host key. Default <code>ryme-data</code>.</li>
       </ul>
       <p>A domain replaces the IP. Point the name at this machine, set <code>RYME_PUBLIC</code>, and start again. The certificate stays. <code>--new-invite</code> retires the token and prints a new link. The certificate is unchanged.</p>
-      <p>Extra rooms are names in <code>$RYME_DATA/channels</code>, one per line. Restart to load them. A line starting with <code>#</code> is a note.</p>
+      <p>Room names are lines in <code>$RYME_DATA/channels</code>, one per line. A new server writes Room 1 and Room 2 there. Restart to load them. A line starting with <code>#</code> is a note.</p>
       <h2>A noisy guest</h2>
       <p>The server has to be running. These commands use the same <code>RYME_DATA</code> and talk to it on this machine. They do not print a new invite.</p>
       <pre><code>sudo RYME_DATA=/var/lib/ryme ryme-server --lock

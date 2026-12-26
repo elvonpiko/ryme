@@ -74,7 +74,7 @@ docker compose up -d</code></pre>
 docker compose up -d
 docker compose logs ryme</code></pre>
       <h2>Rooms and a new invite</h2>
-      <p>The volume holds a <code>channels</code> file next to the key. One room name per line. Lobby is always there. Restart after you edit it.</p>
+      <p>The volume holds a <code>channels</code> file next to the key. One room name per line. A new volume starts with Room 1 and Room 2. Restart after you edit the file.</p>
       <p>To retire a leaked link, run once with <code>--new-invite</code>. Old links stop. The certificate stays, and the log prints the new link.</p>
       <p>The same container can refuse a guest. The server has to be up. <code>--lock</code> refuses new people, and someone already in can reconnect. <code>--drop</code> ends the session whose <code>user_id</code> is in the log. <code>--ban</code> refuses the 16 hex digits on the <code>admitted</code> line until <code>--unban</code>.</p>
       <pre><code>docker compose exec ryme ryme-server --lock

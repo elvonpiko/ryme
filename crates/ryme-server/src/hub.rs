@@ -128,6 +128,26 @@ impl Hub {
         cards
     }
 
+    /// Replace the room list. A fresh server uses this instead of Lobby.
+    pub fn replace_rooms(&mut self, rooms: Vec<String>) {
+        let mut clean = Vec::new();
+        for name in rooms {
+            let Ok(name) = ryme_proto::clean_label(&name, ryme_proto::MAX_CHANNEL) else {
+                continue;
+            };
+            if clean.iter().any(|room| room == &name) {
+                continue;
+            }
+            clean.push(name);
+            if clean.len() >= MAX_ROOMS {
+                break;
+            }
+        }
+        if !clean.is_empty() {
+            self.channels = clean;
+        }
+    }
+
     /// The host decides which rooms exist. A join cannot invent one.
     pub fn allow(&mut self, name: &str) {
         let Ok(name) = ryme_proto::clean_label(name, ryme_proto::MAX_CHANNEL) else {

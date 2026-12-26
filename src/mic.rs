@@ -113,11 +113,24 @@ impl Mic {
         // Denoise runs for the speech detector either way. The cleaned sound
         // is used only while the room itself is noisy, and the switch is faded
         // so a change is not a click.
-        let wet = self.room.hear(&pcm, speech, how.clean);
+        let mut wet = self.room.hear(&pcm, speech, how.clean);
         let tone = self.room.tone();
-        if wet > 0.0 {
-            for (sample, clean) in pcm.iter_mut().zip(cleaned) {
-                *sample += (clean - *sample) * wet;
+        // A word starting is often still quiet to the detector. Leave it dry
+        // as soon as the level is a voice, or the pause fade rewrites the start.
+        let level_now = rms(&pcm);
+        if !tone
+            && !self.room.steady()
+            && (speech > 0.35 || level_now > (self.room.floor * 2.2).max(0.006))
+        {
+            wet = 0.0;
+            self.room.wet = 0.0;
+        }
+        let wet_from = self.room.mixed;
+        self.room.mixed = wet;
+        if wet_from > 0.0 || wet > 0.0 {
+            for (n, (sample, clean)) in pcm.iter_mut().zip(cleaned).enumerate() {
+                let mix = wet_from + (wet - wet_from) * (n as f32 / FRAME as f32);
+                *sample += (clean - *sample) * mix;
             }
         }
         // After a sentence the remover still takes a fan for a voice. A fan
@@ -252,8 +265,6 @@ struct Room {
     last: f32,
     /// Frames in a row with no speech. A consonant is shorter than a pause.
     quiet: u32,
-    /// Frames in a row quiet enough to be a pause rather than a word.
-    low: u32,
     /// Recent frame levels. A fan stays flat. A voice does not.
     hist: [f32; 20],
     filled: usize,
@@ -262,6 +273,8 @@ struct Room {
     noisy: bool,
     /// 1 while a voice may pass. 0 while a fan is turned down.
     open: f32,
+    /// Mix used on the previous frame, so a change can be faded.
+    mixed: f32,
 }
 
 impl Room {
@@ -271,12 +284,12 @@ impl Room {
             wet: 0.0,
             last: 0.0,
             quiet: 0,
-            low: 0,
             hist: [0.0; 20],
             filled: 0,
             at: 0,
             noisy: false,
             open: 1.0,
+            mixed: 0.0,
         }
     }
 
@@ -306,6 +319,24 @@ impl Room {
         var.sqrt() / mean < 0.12
     }
 
+    /// A fan or a hiss stays flat. The air in a clean pause does not.
+    fn steady(&self) -> bool {
+        if self.filled < self.hist.len() {
+            return false;
+        }
+        let mean = self.hist.iter().sum::<f32>() / self.hist.len() as f32;
+        if mean < 0.003 || mean > 0.025 {
+            return false;
+        }
+        let var = self
+            .hist
+            .iter()
+            .map(|level| (level - mean) * (level - mean))
+            .sum::<f32>()
+            / self.hist.len() as f32;
+        var.sqrt() / mean < 0.15
+    }
+
     fn hear(&mut self, pcm: &Pcm, speech: f32, clean: bool) -> f32 {
         let level = rms(pcm);
         // The floor follows a pause that lasts. A consonant or a word starting
@@ -320,37 +351,38 @@ impl Room {
         } else {
             self.quiet = 0;
         }
-        // A pause stays down. A consonant rises within a few frames.
-        if level < 0.012 {
-            self.low = self.low.saturating_add(1);
-        } else {
-            self.low = 0;
-        }
         if level < self.floor {
             self.floor = self.floor * 0.9 + level * 0.1;
         } else if (self.quiet > 15 || self.tone()) && steady {
             self.floor += (level - self.floor) * 0.12;
         }
         self.floor = self.floor.clamp(0.000_01, 0.05);
-        // Clean a noisy pause, and a fan that sits still. Leave a voice dry:
-        // the remover rewrites it, and a clean recording then sounds worse.
-        let pause = self.low > 20 && self.quiet > 15;
-        if self.floor > 0.003 && (pause || self.tone()) {
+        // A clean recording still has a little air in the pauses. That air
+        // moves. A fan or a hiss does not, and only that is a noisy room.
+        if self.tone() || self.steady() {
             self.noisy = true;
-        } else if self.floor < 0.0015 {
+        } else if self.floor < 0.002 && !self.steady() {
             self.noisy = false;
         }
-        // Once the room is known to be noisy, clean as soon as the voice stops.
-        // Speech itself stays dry.
+        // Once the room is known to be noisy, clean a pause. A quiet syllable
+        // is still speech: the remover rewrites it, and the word after a pause
+        // then scores worse than the dry voice.
+        let near_floor = level < (self.floor * 2.2).max(0.006);
         let want = if !clean {
             0.0
-        } else if self.noisy && (self.tone() || level < 0.012) {
+        } else if self.tone() || self.steady() || (self.noisy && near_floor && speech < 0.35) {
             1.0
         } else {
             0.0
         };
-        // About 40 ms from dry to cleaned, and back.
-        self.wet += (want - self.wet) * 0.25;
+        // About 40 ms into a pause. A voice coming back is left dry sooner,
+        // or the fade keeps rewriting the start of the next word.
+        let step = if want < self.wet && speech > 0.5 {
+            0.55
+        } else {
+            0.25
+        };
+        self.wet += (want - self.wet) * step;
         if self.wet < 0.01 && want == 0.0 {
             self.wet = 0.0;
         }

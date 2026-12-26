@@ -1,0 +1,31 @@
+# A Pi with no public address. RYME_PUBLIC is the host and port playit shows.
+# PLAYIT_SECRET_KEY is the agent secret.
+services:
+  ryme:
+    image: ghcr.io/elvonpiko/ryme-server:0.1.48
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    environment:
+      RYME_DATA: /var/lib/ryme
+      RYME_BIND: 0.0.0.0:1542
+      RYME_PUBLIC: ${RYME_PUBLIC:-}
+    ports:
+      - "1542:1542/udp"
+      - "1542:1542/tcp"
+    volumes:
+      - ryme-data:/var/lib/ryme
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=8m
+  playit:
+    image: ghcr.io/playit-cloud/playit-agent:latest
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      SECRET_KEY: ${PLAYIT_SECRET_KEY}
+    depends_on:
+      - ryme
+volumes:
+  ryme-data:

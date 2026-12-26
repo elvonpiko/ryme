@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0c0e">
+<title>Clients — Ryme</title>
+<meta name="description" content="Download the Ryme client for Windows, Mac, or Linux. A name and an invite are the whole session.">
+<link rel="canonical" href="https://ryme.chat/docs/clients">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ryme">
+<meta property="og:url" content="https://ryme.chat/docs/clients">
+<meta property="og:title" content="Clients — Ryme">
+<meta property="og:description" content="Download the Ryme client for Windows, Mac, or Linux. A name and an invite are the whole session.">
+<meta property="og:image" content="https://ryme.chat/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Clients — Ryme">
+<meta name="twitter:description" content="Download the Ryme client for Windows, Mac, or Linux. A name and an invite are the whole session.">
+<meta name="twitter:image" content="https://ryme.chat/og.png">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<div class="sky" aria-hidden="true">
+  <i style="left:12%;top:18%;opacity:.4"></i>
+  <i style="left:70%;top:12%;opacity:.3"></i>
+  <i style="left:84%;top:30%;opacity:.45"></i>
+  <i style="left:40%;top:80%;opacity:.25"></i>
+</div>
+<div class="wrap">
+  <nav>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
+      ryme
+    </a>
+    <div class="nav-links">
+      <a class="here" href="/docs/">Docs</a>
+      <a class="star" href="https://github.com/elvonpiko/ryme">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.2l1.7 3.9 4.2.4-3.2 2.8.9 4.1L8 10.3 4.4 12.4l.9-4.1L2.1 5.5l4.2-.4z"/></svg>
+        Star
+      </a>
+    </div>
+  </nav>
+  <div class="doc">
+    <aside class="side">
+      <a href="/docs/">Overview</a>
+      <a href="/docs/server">Server</a>
+      <a class="here" href="/docs/clients">Clients</a>
+      <a href="/docs/docker">Docker</a>
+      <a href="/docs/reach">Network</a>
+    </aside>
+    <article class="prose" id="content">
+      <h1>Desktop clients</h1>
+      <p class="lede">The client is a native Rust window. There is no embedded browser. Phones and tablets are not supported. The published client is 0.1.48.</p>
+      <h2>Install</h2>
+      <p id="windows">Windows. The setup is <a href="https://github.com/elvonpiko/ryme/releases/latest/download/Ryme-Setup-x64.exe">Ryme-Setup-x64.exe</a>.</p>
+      <p id="linux">Linux, x86_64. Debian and Arch are separate files.</p>
+      <p>Install the <a href="https://github.com/elvonpiko/ryme/releases/latest/download/ryme-amd64.deb">Debian package</a>:</p>
+      <pre><code>sudo dpkg -i ryme-amd64.deb</code></pre>
+      <p>Install the <a href="https://github.com/elvonpiko/ryme/releases/latest/download/ryme-x86_64.pkg.tar.zst">Arch package</a>:</p>
+      <pre><code>sudo pacman -U ryme-x86_64.pkg.tar.zst</code></pre>
+      <p id="macos">Mac. Apple silicon and Intel are separate files. <a href="https://github.com/elvonpiko/ryme/releases/latest/download/Ryme-mac-arm64.dmg">Apple silicon</a> and <a href="https://github.com/elvonpiko/ryme/releases/latest/download/Ryme-mac-intel.dmg">Intel</a>. Open the disk image and move Ryme to Applications.</p>
+      <h2>Join</h2>
+      <p>Click the <code>https://ryme.chat/#…</code> invite, or paste it, type the name people should see, and press Join. The page opens the app. There is no saved list of old invites. If the link changes, paste the new one.</p>
+      <p>Mute and deafen are on the card. Closing the card leaves Ryme in the tray. Settings shows Server RTT while a call is up: lime at or under 80 ms, rose above that, and stale when updates stop. The client checks for a signed release and asks before it restarts into it.</p>
+      <p>Push-to-talk is one letter, V unless you choose another. Windows can see that key in other apps. Linux and Mac see it while the window is focused. Leave push-to-talk off and the microphone stays open while Ryme is running, including from the tray. Soften noise is a quiet expander, not a denoiser.</p>
+    </article>
+  </div>
+  <footer>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
+      ryme
+    </a>
+    <div>ryme.chat</div>
+  </footer>
+</div>
+</body>
+</html>

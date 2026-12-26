@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0c0e">
+<title>Server — Ryme</title>
+<meta name="description" content="Install ryme-server, open UDP and TCP 1542, and share the invite it prints.">
+<link rel="canonical" href="https://ryme.chat/docs/server">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ryme">
+<meta property="og:url" content="https://ryme.chat/docs/server">
+<meta property="og:title" content="Server — Ryme">
+<meta property="og:description" content="Install ryme-server, open UDP and TCP 1542, and share the invite it prints.">
+<meta property="og:image" content="https://ryme.chat/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Server — Ryme">
+<meta name="twitter:description" content="Install ryme-server, open UDP and TCP 1542, and share the invite it prints.">
+<meta name="twitter:image" content="https://ryme.chat/og.png">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<div class="sky" aria-hidden="true">
+  <i style="left:12%;top:18%;opacity:.4"></i>
+  <i style="left:70%;top:12%;opacity:.3"></i>
+  <i style="left:84%;top:30%;opacity:.45"></i>
+  <i style="left:40%;top:80%;opacity:.25"></i>
+</div>
+<div class="wrap">
+  <nav>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
+      ryme
+    </a>
+    <div class="nav-links">
+      <a class="here" href="/docs/">Docs</a>
+      <a class="star" href="https://github.com/elvonpiko/ryme">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.2l1.7 3.9 4.2.4-3.2 2.8.9 4.1L8 10.3 4.4 12.4l.9-4.1L2.1 5.5l4.2-.4z"/></svg>
+        Star
+      </a>
+    </div>
+  </nav>
+  <div class="doc">
+    <aside class="side">
+      <a href="/docs/">Overview</a>
+      <a class="here" href="/docs/server">Server</a>
+      <a href="/docs/clients">Clients</a>
+      <a href="/docs/docker">Docker</a>
+      <a href="/docs/reach">Network</a>
+    </aside>
+    <article class="prose" id="content">
+      <h1>ryme-server</h1>
+      <p class="lede">One binary. No database. The first start writes a certificate and prints the invite.</p>
+      <h2>Install</h2>
+      <p>Linux, including Raspberry Pi OS. The script downloads the binary and checks it. It does not start the server.</p>
+      <pre><code>curl -fsSL https://ryme.chat/install | bash</code></pre>
+      <p>With <code>sudo</code>, the binary lands in <code>/usr/local/bin</code>. Without it, in <code>~/.local/bin</code>. <a href="/docs/docker">Docker</a> is the same server when you would rather not install a binary.</p>
+      <h2>Start</h2>
+      <pre><code>sudo mkdir -p /var/lib/ryme
+sudo RYME_DATA=/var/lib/ryme RYME_PUBLIC=203.0.113.4:1542 ryme-server</code></pre>
+      <p>The log prints:</p>
+      <pre><code>https://ryme.chat/#203.0.113.4/…</code></pre>
+      <p>That line is the invite. Port 1542 is left off it. Another port stays in the link, as in <code>https://ryme.chat/#voice.example:443/…</code>. Lobby is already open. Leave <code>RYME_PUBLIC</code> unset and the invite says <code>0.0.0.0</code>, which only this machine can use.</p>
+      <h2>Settings</h2>
+      <ul>
+        <li><code>RYME_BIND</code> — listen address. Default <code>0.0.0.0:1542</code>. UDP and TCP share that port.</li>
+        <li><code>RYME_PUBLIC</code> — the host and port printed in the invite, such as <code>voice.example:1542</code>.</li>
+        <li><code>RYME_DATA</code> — certificate, admission token, and host key. Default <code>ryme-data</code>.</li>
+      </ul>
+      <p>A domain replaces the IP. Point the name at this machine, set <code>RYME_PUBLIC</code>, and start again. The certificate stays. <code>--new-invite</code> retires the token and prints a new link. The certificate is unchanged.</p>
+      <p>Extra rooms are names in <code>$RYME_DATA/channels</code>, one per line. Restart to load them. A line starting with <code>#</code> is a note.</p>
+      <h2>A noisy guest</h2>
+      <p>The server has to be running. These commands use the same <code>RYME_DATA</code> and talk to it on this machine. They do not print a new invite.</p>
+      <pre><code>sudo RYME_DATA=/var/lib/ryme ryme-server --lock
+sudo RYME_DATA=/var/lib/ryme ryme-server --unlock
+sudo RYME_DATA=/var/lib/ryme ryme-server --drop 4
+sudo RYME_DATA=/var/lib/ryme ryme-server --ban 0123456789abcdef
+sudo RYME_DATA=/var/lib/ryme ryme-server --unban 0123456789abcdef</code></pre>
+      <p><code>--lock</code> refuses new people. Someone already in can reconnect. <code>--unlock</code> opens the door again. <code>--drop</code> ends that session. The number is the <code>user_id</code> in the log. <code>--ban</code> refuses that card until <code>--unban</code>. The card is the 16 hex digits on the <code>admitted</code> line.</p>
+      <h2>Firewall</h2>
+      <pre><code>sudo ufw allow 1542/udp
+sudo ufw allow 1542/tcp</code></pre>
+      <p>QUIC is the first attempt. TCP is there for a network that drops UDP. Both have to be open, on the machine and in a cloud firewall if there is one. The name, if you use one, must be DNS-only. A proxied record does not carry UDP.</p>
+    </article>
+  </div>
+  <footer>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
+      ryme
+    </a>
+    <div>ryme.chat</div>
+  </footer>
+</div>
+</body>
+</html>

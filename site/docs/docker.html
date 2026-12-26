@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0c0e">
+<title>Docker — Ryme</title>
+<meta name="description" content="Run the Ryme server in Docker. UDP and TCP 1542, one invite, the certificate kept in a volume.">
+<link rel="canonical" href="https://ryme.chat/docs/docker">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ryme">
+<meta property="og:url" content="https://ryme.chat/docs/docker">
+<meta property="og:title" content="Docker — Ryme">
+<meta property="og:description" content="Run the Ryme server in Docker. UDP and TCP 1542, one invite, the certificate kept in a volume.">
+<meta property="og:image" content="https://ryme.chat/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Docker — Ryme">
+<meta name="twitter:description" content="Run the Ryme server in Docker. UDP and TCP 1542, one invite, the certificate kept in a volume.">
+<meta name="twitter:image" content="https://ryme.chat/og.png">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<div class="sky" aria-hidden="true">
+  <i style="left:12%;top:18%;opacity:.4"></i>
+  <i style="left:70%;top:12%;opacity:.3"></i>
+  <i style="left:84%;top:30%;opacity:.45"></i>
+  <i style="left:40%;top:80%;opacity:.25"></i>
+</div>
+<div class="wrap">
+  <nav>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
+      ryme
+    </a>
+    <div class="nav-links">
+      <a class="here" href="/docs/">Docs</a>
+      <a class="star" href="https://github.com/elvonpiko/ryme">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.2l1.7 3.9 4.2.4-3.2 2.8.9 4.1L8 10.3 4.4 12.4l.9-4.1L2.1 5.5l4.2-.4z"/></svg>
+        Star
+      </a>
+    </div>
+  </nav>
+  <div class="doc">
+    <aside class="side">
+      <a href="/docs/">Overview</a>
+      <a href="/docs/server">Server</a>
+      <a href="/docs/clients">Clients</a>
+      <a class="here" href="/docs/docker">Docker</a>
+      <a href="/docs/reach">Network</a>
+    </aside>
+    <article class="prose" id="content">
+      <h1>Docker</h1>
+      <p class="lede">Pull the image and start. Friends still download the client from this site.</p>
+      <p>The image is <a href="https://github.com/elvonpiko/ryme/pkgs/container/ryme-server">ghcr.io/elvonpiko/ryme-server</a>. <code>0.1.48</code> is this release. It listens on UDP and TCP 1542, and it does not keep running as root. The invite stays in a volume. Open both protocols on the router and the cloud firewall. A TCP connection alone cannot show that UDP failed.</p>
+      <h2>A public address</h2>
+      <p>Use the machine’s IP, or a domain that points at it. Open <a href="/docs/reach">UDP and TCP 1542</a>, then:</p>
+      <pre><code>mkdir ryme &amp;&amp; cd ryme
+curl -fsSL https://ryme.chat/compose.yaml -o compose.yaml
+printf 'RYME_PUBLIC=203.0.113.4:1542\n' &gt; .env
+docker compose up -d
+docker compose logs ryme</code></pre>
+      <p>Copy the <code>https://ryme.chat/#…</code> line from the log. To print a domain instead of the IP, change <code>RYME_PUBLIC</code> in <code>.env</code> and start again. The certificate stays.</p>
+      <pre><code>printf 'RYME_PUBLIC=voice.example:1542\n' &gt; .env
+docker compose up -d</code></pre>
+      <h2>No public address</h2>
+      <p>A Pi at home, or a network that cannot take an inbound port, can use playit. Create an agent secret first. Friends do not install playit.</p>
+      <pre><code>curl -fsSL https://ryme.chat/compose.playit.yaml -o compose.yaml
+printf 'PLAYIT_SECRET_KEY=your-secret\n' &gt; .env
+docker compose up -d</code></pre>
+      <p>Add a UDP tunnel and a TCP tunnel. Local address <code>127.0.0.1</code>, local port <code>1542</code>. An invite can name one host and one port. If playit gives the two tunnels different public ports, the automatic fallback cannot use both. A machine that publishes UDP and TCP on the same public port is the path that fails over by itself.</p>
+      <pre><code>printf 'PLAYIT_SECRET_KEY=your-secret\nRYME_PUBLIC=name.ply.gg:12345\n' &gt; .env
+docker compose up -d
+docker compose logs ryme</code></pre>
+      <h2>Rooms and a new invite</h2>
+      <p>The volume holds a <code>channels</code> file next to the key. One room name per line. Lobby is always there. Restart after you edit it.</p>
+      <p>To retire a leaked link, run once with <code>--new-invite</code>. Old links stop. The certificate stays, and the log prints the new link.</p>
+      <p>The same container can refuse a guest. The server has to be up. <code>--lock</code> refuses new people, and someone already in can reconnect. <code>--drop</code> ends the session whose <code>user_id</code> is in the log. <code>--ban</code> refuses the 16 hex digits on the <code>admitted</code> line until <code>--unban</code>.</p>
+      <pre><code>docker compose exec ryme ryme-server --lock
+docker compose exec ryme ryme-server --drop 4
+docker compose exec ryme ryme-server --ban 0123456789abcdef</code></pre>
+      <pre><code>docker compose stop
+docker compose run --rm --service-ports ryme --new-invite
+docker compose up -d</code></pre>
+      <p>The <a href="https://github.com/elvonpiko/ryme/blob/v0.1.48/Dockerfile">Dockerfile</a> is the recipe the image uses. Anyone who can read <code>key.der</code> can pretend to be the server. Leave the volume on this machine.</p>
+    </article>
+  </div>
+  <footer>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
+      ryme
+    </a>
+    <div>ryme.chat</div>
+  </footer>
+</div>
+</body>
+</html>

@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0c0e">
+<title>Network — Ryme</title>
+<meta name="description" content="Open UDP and TCP 1542. Ryme tries QUIC first, then TLS on the same port.">
+<link rel="canonical" href="https://ryme.chat/docs/reach">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ryme">
+<meta property="og:url" content="https://ryme.chat/docs/reach">
+<meta property="og:title" content="Network — Ryme">
+<meta property="og:description" content="Open UDP and TCP 1542. Ryme tries QUIC first, then TLS on the same port.">
+<meta property="og:image" content="https://ryme.chat/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Network — Ryme">
+<meta name="twitter:description" content="Open UDP and TCP 1542. Ryme tries QUIC first, then TLS on the same port.">
+<meta name="twitter:image" content="https://ryme.chat/og.png">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<div class="sky" aria-hidden="true">
+  <i style="left:12%;top:18%;opacity:.4"></i>
+  <i style="left:70%;top:12%;opacity:.3"></i>
+  <i style="left:84%;top:30%;opacity:.45"></i>
+  <i style="left:40%;top:80%;opacity:.25"></i>
+</div>
+<div class="wrap">
+  <nav>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
+      ryme
+    </a>
+    <div class="nav-links">
+      <a class="here" href="/docs/">Docs</a>
+      <a class="star" href="https://github.com/elvonpiko/ryme">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.2l1.7 3.9 4.2.4-3.2 2.8.9 4.1L8 10.3 4.4 12.4l.9-4.1L2.1 5.5l4.2-.4z"/></svg>
+        Star
+      </a>
+    </div>
+  </nav>
+  <div class="doc">
+    <aside class="side">
+      <a href="/docs/">Overview</a>
+      <a href="/docs/server">Server</a>
+      <a href="/docs/clients">Clients</a>
+      <a href="/docs/docker">Docker</a>
+      <a class="here" href="/docs/reach">Network</a>
+    </aside>
+    <article class="prose" id="content">
+      <h1>Network</h1>
+      <p class="lede">The invite is one host and one port. QUIC and TLS both use that port.</p>
+      <pre><code>https://ryme.chat/#203.0.113.4/…
+https://ryme.chat/#voice.example/…</code></pre>
+      <p>The host is the public IP, or a domain that points at the machine. The server prints the line from <code>RYME_PUBLIC</code>. When the link names no port, that port is 1542.</p>
+      <h2>Two ways in</h2>
+      <p>The client starts a QUIC handshake immediately. Voice on that path is a datagram: a lost packet does not delay the next one. After 300 ms it also tries TLS on TCP to the same host and port. If TCP connects first, the call can start there while Ryme keeps trying QUIC. Voice moves only after a datagram has come back on that path. A handshake alone is not a working voice path.</p>
+      <p>On TCP, voice waits in a short queue. Only frames the application has not sent yet can be dropped. Bytes already accepted by TLS or TCP stay on the wire until they arrive or the connection closes. A writer that stays stuck closes that connection. The next join races QUIC and TCP again.</p>
+      <p>Each person picks their own path, so a room can mix them. A stall on a TCP upload delays that speaker for everyone. A stall on a TCP download delays every voice for that listener. The other connections keep going.</p>
+      <p>Ping is not this test. Ping is ICMP. A machine can answer ping and still drop the call. Settings shows Server RTT, the time to this server on the path the call is using. Lime at or under 80 ms. The line says stale when updates stop.</p>
+      <p><code>ryme --probe</code> and the invite tries QUIC, then TCP, and prints the address, the result, and the time for each. A TCP connection alone cannot show that UDP failed. Check both protocols on the same public port, on the router, and on the cloud firewall.</p>
+      <h2>Open the port</h2>
+      <p>An HTTP tunnel does not carry the UDP path. Cloudflare’s proxy, and a normal HTTP tunnel, are for pages.</p>
+      <pre><code>sudo ufw allow 1542/udp
+sudo ufw allow 1542/tcp</code></pre>
+      <p>A cloud panel often has a second firewall. Allow both protocols there too. A domain’s A record stays DNS-only, so UDP is not sent at the proxy.</p>
+      <h2>At home</h2>
+      <p>Forward UDP and TCP from the same public port to this machine’s 1542. If the outside port is different, <code>RYME_PUBLIC</code> uses that port. Docker still publishes <code>1542:1542/udp</code> and <code>1542:1542/tcp</code>.</p>
+      <p>playit is the path when you cannot forward. Add a UDP tunnel and a TCP tunnel to <code>127.0.0.1:1542</code>. The invite can name only one of those public ports. Details are on the <a href="/docs/docker">Docker</a> page.</p>
+    </article>
+  </div>
+  <footer>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
+      ryme
+    </a>
+    <div>ryme.chat</div>
+  </footer>
+</div>
+</body>
+</html>

@@ -28,7 +28,7 @@ fn center(ui: &crate::MainWindow) {
     if size.width <= 1 || size.height <= 1 {
         return;
     }
-    let Some((x, y)) = work_center(&window, size.width, size.height) else {
+    let Some((x, y)) = work_center(window, size.width, size.height) else {
         return;
     };
     window.set_position(slint::PhysicalPosition::new(x, y));

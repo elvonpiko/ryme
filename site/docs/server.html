@@ -12,12 +12,18 @@
 <meta property="og:url" content="https://ryme.chat/docs/server">
 <meta property="og:title" content="Server — Ryme">
 <meta property="og:description" content="Install ryme-server, open UDP and TCP 1542, and share the invite it prints.">
-<meta property="og:image" content="https://ryme.chat/og.png">
+<meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Ryme, voice chat stripped to the wire">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Server — Ryme">
 <meta name="twitter:description" content="Install ryme-server, open UDP and TCP 1542, and share the invite it prints.">
-<meta name="twitter:image" content="https://ryme.chat/og.png">
+<meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
+<meta name="twitter:image:alt" content="Ryme, voice chat stripped to the wire">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/docs.css">
 </head>
 <body>
@@ -55,14 +61,14 @@
       <p class="lede">One binary. No database. The first start writes a certificate and prints the invite.</p>
       <h2>Install</h2>
       <p>Linux, including Raspberry Pi OS. The script downloads the binary and checks it. It does not start the server.</p>
-      <pre><code>curl -fsSL https://ryme.chat/install | bash</code></pre>
+      <pre><code>curl -fsSL https://ryme.chat/install | sh</code></pre>
       <p>The script needs <code>curl</code>, <code>openssl</code>, <code>python3</code>, and <code>sha256sum</code>. It checks the Ed25519 signature and the SHA-256 checksum before it installs anything. With <code>sudo</code>, the binary lands in <code>/usr/local/bin</code>. Without it, in <code>~/.local/bin</code>. <a href="/docs/docker">Docker</a> is the same server when you would rather not install a binary.</p>
       <h2>Start</h2>
       <pre><code>sudo mkdir -p /var/lib/ryme
 sudo RYME_DATA=/var/lib/ryme RYME_PUBLIC=203.0.113.4:1542 /usr/local/bin/ryme-server</code></pre>
       <p>If the binary is in <code>~/.local/bin</code>, run that full path. <code>sudo ryme-server</code> will not find it.</p>
       <h2>Keep it running</h2>
-      <p>The server does not update itself. Stop it, replace the binary, and start it again. The client and the server have to be the same version. Copy <code>RYME_DATA</code> to back up the certificate, invite, and host key. A quiet room uses little CPU. Each extra speaker adds one Opus stream to every listener.</p>
+      <p>The server does not update itself. Stop it, replace the binary, and start it again. The client and the server have to be the same version. Copy <code>RYME_DATA</code> to back up the certificate, invite, and host key. A quiet room uses little CPU. Each extra speaker adds one Opus stream to every listener. The server writes startup, admitted names and cards, and connection failures to stderr. With the systemd unit those lines are in <code>journalctl -u ryme-server</code>. Ryme does not rotate or expire them.</p>
       <pre><code>sudo useradd --system --home /var/lib/ryme --shell /usr/sbin/nologin ryme
 sudo mkdir -p /var/lib/ryme
 sudo chown ryme:ryme /var/lib/ryme
@@ -79,7 +85,7 @@ sudo systemctl enable --now ryme-server</code></pre>
         <li><code>RYME_PUBLIC</code> — the host and port printed in the invite, such as <code>voice.example:1542</code>.</li>
         <li><code>RYME_DATA</code> — certificate, admission token, and host key. Default <code>ryme-data</code>.</li>
       </ul>
-      <p>A domain replaces the IP. Point the name at this machine, set <code>RYME_PUBLIC</code>, and start again. The certificate stays. <code>--new-invite</code> retires the token and prints a new link. The certificate is unchanged.</p>
+      <p>A domain replaces the IP. Point the name at this machine, set <code>RYME_PUBLIC</code>, and start again. The certificate stays. <code>--new-invite</code> retires the token and prints a new link. The certificate is unchanged. People already connected stay.</p>
       <p>Room names are lines in <code>$RYME_DATA/channels</code>, one per line. A new server writes Room 1 and Room 2 there. Restart to load them. A line starting with <code>#</code> is a note.</p>
       <h2>A noisy guest</h2>
       <p>The server has to be running. These commands use the same <code>RYME_DATA</code> and talk to it on this machine. They do not print a new invite.</p>
@@ -89,7 +95,7 @@ sudo RYME_DATA=/var/lib/ryme /usr/local/bin/ryme-server --drop 4
 sudo RYME_DATA=/var/lib/ryme /usr/local/bin/ryme-server --ban 0123456789abcdef
 sudo RYME_DATA=/var/lib/ryme /usr/local/bin/ryme-server --unban 0123456789abcdef</code></pre>
       <p>If the binary is in <code>~/.local/bin</code>, use that full path here too.</p>
-      <p><code>--lock</code> refuses new people. Someone already in can reconnect. <code>--unlock</code> opens the door again. <code>--drop</code> ends that session. The number is the <code>user_id</code> in the log. <code>--ban</code> refuses that card until <code>--unban</code>. The card is the 16 hex digits on the <code>admitted</code> line.</p>
+      <p><code>--lock</code> refuses new people. Someone already in can reconnect. <code>--unlock</code> opens the door again. <code>--drop</code> ends that session. The number is the <code>user_id</code> in the log. <code>--ban</code> refuses that card until <code>--unban</code>. The card is the 16 hex digits on the <code>admitted</code> line. It is a client-supplied id for this server, not a cryptographic identity.</p>
       <h2>Firewall</h2>
       <pre><code>sudo ufw allow 1542/udp
 sudo ufw allow 1542/tcp</code></pre>

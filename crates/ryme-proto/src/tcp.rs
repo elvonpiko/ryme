@@ -20,8 +20,11 @@ pub fn encode_tagged(tag: u8, payload: &[u8]) -> Result<Vec<u8>, ProtoError> {
     Ok(out)
 }
 
+/// Tag, payload, and bytes consumed.
+type TaggedFrame<'a> = (u8, &'a [u8], usize);
+
 /// `None` means the buffer does not hold a whole frame yet.
-pub fn decode_tagged(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, ProtoError> {
+pub fn decode_tagged(buf: &[u8]) -> Result<Option<TaggedFrame<'_>>, ProtoError> {
     if buf.len() < 3 {
         return Ok(None);
     }

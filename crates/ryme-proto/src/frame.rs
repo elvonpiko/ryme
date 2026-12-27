@@ -120,7 +120,10 @@ mod tests {
         }
         let mut other = encode_server(&ServerMsg::Pong { token: 1 }).unwrap();
         other[4] = 1;
-        assert_eq!(decode_server_frame(&other).unwrap_err(), ProtoError::Version);
+        assert_eq!(
+            decode_server_frame(&other).unwrap_err(),
+            ProtoError::Version
+        );
     }
 
     #[test]

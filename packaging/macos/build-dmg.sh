@@ -20,6 +20,7 @@ install -m 0755 "$binary" "$app/Contents/MacOS/Ryme"
 install -m 0644 LICENSE "$app/Contents/Resources/LICENSE"
 install -m 0644 THIRD_PARTY_LICENSES "$app/Contents/Resources/THIRD_PARTY_LICENSES"
 install -m 0644 fonts/SpaceGrotesk-OFL.txt "$app/Contents/Resources/SpaceGrotesk-OFL.txt"
+install -m 0644 crates/opusic-sys/opus/COPYING "$app/Contents/Resources/Opus-COPYING"
 sed "s/VERSION/${version}/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 
 iset="$icons/ryme.iconset"

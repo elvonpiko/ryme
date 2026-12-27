@@ -208,7 +208,12 @@ mod tests {
 
     #[test]
     fn a_device_at_another_rate_keeps_the_voice_clean() {
-        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (96_000, 48_000), (16_000, 48_000)] {
+        for (from, to) in [
+            (44_100, 48_000),
+            (48_000, 44_100),
+            (96_000, 48_000),
+            (16_000, 48_000),
+        ] {
             for hz in [200.0, 1_000.0, 6_000.0] {
                 let input = tone(hz, from, 0.5, from as usize);
                 let mut rate = Rate::new(from, to);
@@ -216,9 +221,17 @@ mod tests {
                 for part in input.chunks(441) {
                     rate.convert(part, &mut out);
                 }
-                assert!((out.len() as i64 - i64::from(to)).abs() < 100, "{}", out.len());
+                assert!(
+                    (out.len() as i64 - i64::from(to)).abs() < 100,
+                    "{}",
+                    out.len()
+                );
                 let wrong = unlike_tone(&out[2_000..out.len() - 2_000], hz, to);
-                assert!(wrong < 0.002, "{from} to {to} at {hz} Hz: {:.2}%", wrong * 100.0);
+                assert!(
+                    wrong < 0.002,
+                    "{from} to {to} at {hz} Hz: {:.2}%",
+                    wrong * 100.0
+                );
             }
         }
     }

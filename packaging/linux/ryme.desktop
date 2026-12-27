@@ -2,7 +2,7 @@
 Type=Application
 Name=Ryme
 GenericName=Voice chat
-Comment=A quiet room for voices
+Comment=Self-hosted voice chat for small groups
 Exec=ryme %u
 Icon=ryme
 Terminal=false

@@ -3,7 +3,7 @@
 # stages the files this recipe installs and sets pkgver from the release.
 
 pkgname=ryme
-pkgver=0.1.50
+pkgver=0.1.51
 pkgrel=1
 pkgdesc='Self-hosted voice chat for small groups.'
 arch=('x86_64')
@@ -38,4 +38,5 @@ package() {
   install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$startdir/THIRD_PARTY_LICENSES" "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_LICENSES"
   install -Dm644 "$startdir/SpaceGrotesk-OFL.txt" "$pkgdir/usr/share/licenses/$pkgname/SpaceGrotesk-OFL.txt"
+  install -Dm644 "$startdir/Opus-COPYING" "$pkgdir/usr/share/licenses/$pkgname/Opus-COPYING"
 }

@@ -12,12 +12,18 @@
 <meta property="og:url" content="https://ryme.chat/docs/clients">
 <meta property="og:title" content="Clients — Ryme">
 <meta property="og:description" content="Download the Ryme client for Windows, Mac, or Linux. A name and an invite are the whole session.">
-<meta property="og:image" content="https://ryme.chat/og.png">
+<meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Ryme, voice chat stripped to the wire">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Clients — Ryme">
 <meta name="twitter:description" content="Download the Ryme client for Windows, Mac, or Linux. A name and an invite are the whole session.">
-<meta name="twitter:image" content="https://ryme.chat/og.png">
+<meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
+<meta name="twitter:image:alt" content="Ryme, voice chat stripped to the wire">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/docs.css">
 </head>
 <body>
@@ -52,21 +58,24 @@
     </aside>
     <article class="prose" id="content">
       <h1>Desktop clients</h1>
-      <p class="lede">The client is a native Rust window. There is no embedded browser. Phones and tablets are not supported. The published client is 0.1.50, an early beta. It has to match the server.</p>
+      <p class="lede">The client is a native Rust window. There is no embedded browser. Phones and tablets are not supported. The published client is 0.1.51, an early beta. It has to match the server. Windows 10 or later, 64-bit. macOS 12 or later. Linux x86_64 on a current Debian, Ubuntu, or Arch install.</p>
       <h2>Install</h2>
       <p id="windows">Windows. The setup is <a href="https://github.com/elvonpiko/ryme/releases/latest/download/Ryme-Setup-x64.exe">Ryme-Setup-x64.exe</a>.</p>
       <p id="linux">Linux, x86_64. Debian and Arch are separate files.</p>
       <p>Install the <a href="https://github.com/elvonpiko/ryme/releases/latest/download/ryme-amd64.deb">Debian package</a>:</p>
-      <pre><code>sudo dpkg -i ryme-amd64.deb</code></pre>
+      <pre><code>sudo apt install ./ryme-amd64.deb</code></pre>
       <p>Install the <a href="https://github.com/elvonpiko/ryme/releases/latest/download/ryme-x86_64.pkg.tar.zst">Arch package</a>:</p>
       <pre><code>sudo pacman -U ryme-x86_64.pkg.tar.zst</code></pre>
       <p id="macos">Mac. Apple silicon and Intel are separate files. <a href="https://github.com/elvonpiko/ryme/releases/latest/download/Ryme-mac-arm64.dmg">Apple silicon</a> and <a href="https://github.com/elvonpiko/ryme/releases/latest/download/Ryme-mac-intel.dmg">Intel</a>. Open the disk image and move Ryme to Applications.</p>
       <h2>Join</h2>
       <p>Click the <code>https://ryme.chat/#…</code> invite, or paste it, type the name people should see, and press Join. The page opens the app. The client connects, shows every room, and waits. Click the room you want, even when the server has only one. There is no saved list of old invites. If the link changes, paste the new one.</p>
-      <p><img src="/app.png" width="384" height="290" alt="Ryme after connecting, showing the room list"></p>
-      <p>Mute and deafen are on the card. Closing the card leaves Ryme in the tray. Settings shows Server RTT while a call is up: lime at or under 80 ms, rose above that, and stale when updates stop. The update check is a button in Settings. It is not a background poll, and Ryme makes no telemetry calls. A newer signed release is offered, then the client asks before it restarts.</p>
+      <p><img src="/app.png?v=20261227" width="384" height="290" alt="Ryme after connecting, showing the room list"></p>
+      <p>Mute and deafen are in the window. Closing the window leaves Ryme in the tray. Settings shows Server RTT while a call is up: lime at or under 80 ms, rose above that, and stale when updates stop. The update check is a button in Settings. It is not a background poll, and Ryme makes no telemetry calls. A newer signed release is offered, then the client asks before it restarts.</p>
       <p>Push-to-talk is one letter, V unless you choose another. Windows can see that key in other apps. Linux and Mac see it while the window is focused. Leave push-to-talk off and the microphone stays open while Ryme is running, including from the tray. Soften noise uses RNNoise on this computer to take down fans, keyboards, and hiss.</p>
       <p>Windows may show a SmartScreen warning because the setup is not Authenticode-signed. Mac may show a Gatekeeper warning if the disk image is not notarized on that release. The checksums and signature are <a href="https://github.com/elvonpiko/ryme/releases/latest/download/SHA256SUMS">SHA256SUMS</a> and <a href="https://github.com/elvonpiko/ryme/releases/latest/download/SHA256SUMS.sig">SHA256SUMS.sig</a> on the <a href="https://github.com/elvonpiko/ryme/releases/latest">release page</a>. To build from source, see the <a href="https://github.com/elvonpiko/ryme">repository</a>.</p>
+      <a class="slint-badge" href="https://slint.dev">
+        <img src="/made-with-slint.svg" width="212" height="97" alt="Made with Slint">
+      </a>
     </article>
   </div>
   <footer>

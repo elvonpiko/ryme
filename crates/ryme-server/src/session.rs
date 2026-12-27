@@ -35,6 +35,8 @@ const CONTROL_PER_SECOND: u32 = 30;
 // A TCP read can deliver a backlog in one go. The outbound queue keeps the
 // newest frames of that burst. This cap only stops a flood.
 const VOICE_PER_SECOND: u32 = 500;
+/// Host control is loopback only. A local flood must not spawn unbounded tasks.
+const MAX_HOST_CONNECTIONS: usize = 8;
 const ADMIT_WAIT: Duration = Duration::from_secs(5);
 // A slow TCP write must not be cancelled. Two seconds was cutting a voice
 // frame in half on a laggy link and the session then dropped and reconnected.
@@ -894,6 +896,7 @@ fn parse_card(text: &str) -> Option<u64> {
 /// Local control socket. The first 32 bytes are the host key. Then one line:
 /// `drop <id>`, `lock`, `unlock`, `ban <card>`, or `unban <card>`.
 /// Anything else is ignored. The host key never leaves this machine.
+/// Extra connections past the cap are closed, not queued.
 pub(crate) async fn listen_host(addr: SocketAddr, key: [u8; 32], world: Arc<Mutex<World>>) {
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,
@@ -903,12 +906,19 @@ pub(crate) async fn listen_host(addr: SocketAddr, key: [u8; 32], world: Arc<Mute
         }
     };
     tracing::info!(%addr, "host control listening");
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_HOST_CONNECTIONS));
     loop {
         let Ok((mut sock, _)) = listener.accept().await else {
             continue;
         };
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            tracing::info!("host control refused, too many connections");
+            drop(sock);
+            continue;
+        };
         let world = Arc::clone(&world);
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = sock.set_nodelay(true);
             let mut got = [0u8; 32];
             let read =
@@ -963,6 +973,110 @@ mod tests {
         assert!(status.contains("people=0"));
         assert!(status.contains("locked=false"));
         assert!(!status.contains("ticket"));
+    }
+
+    #[tokio::test]
+    async fn host_control_refuses_connections_past_the_cap() {
+        let world = world([7; 32], None);
+        let key = [9u8; 32];
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        tokio::spawn(listen_host(addr, key, Arc::clone(&world)));
+
+        let reply = host_command(addr, &key, "lock").await.unwrap();
+        assert_eq!(reply, "ok");
+        assert!(world.lock().expect("hub").hub.is_locked());
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_HOST_CONNECTIONS {
+            held.push(connect_host(addr).await);
+        }
+        wait_until_host_full(addr, &key).await;
+
+        let mut extra = connect_host(addr).await;
+        extra.write_all(&key).await.ok();
+        extra.write_all(b"unlock\n").await.ok();
+        let mut got = Vec::new();
+        let closed =
+            tokio::time::timeout(Duration::from_millis(400), extra.read_to_end(&mut got)).await;
+        assert!(
+            matches!(closed, Ok(Ok(_)) | Ok(Err(_))),
+            "an extra host connection must be closed"
+        );
+        assert!(
+            !got.starts_with(b"ok"),
+            "an extra host connection must be closed"
+        );
+        assert!(world.lock().expect("hub").hub.is_locked());
+
+        drop(held);
+        let reply = retry_host_command(addr, &key, "unlock").await;
+        assert_eq!(reply, "ok");
+        assert!(!world.lock().expect("hub").hub.is_locked());
+    }
+
+    async fn wait_until_host_full(addr: SocketAddr, key: &[u8; 32]) {
+        for _ in 0..50 {
+            let mut extra = connect_host(addr).await;
+            extra.write_all(key).await.ok();
+            extra.write_all(b"status\n").await.ok();
+            let mut got = Vec::new();
+            let closed =
+                tokio::time::timeout(Duration::from_millis(200), extra.read_to_end(&mut got)).await;
+            if matches!(closed, Ok(Ok(_)) | Ok(Err(_))) && !got.starts_with(b"ok") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("host control did not fill the connection cap");
+    }
+
+    async fn retry_host_command(addr: SocketAddr, key: &[u8; 32], command: &str) -> String {
+        for _ in 0..50 {
+            if let Ok(Ok(reply)) =
+                tokio::time::timeout(Duration::from_millis(400), host_command(addr, key, command))
+                    .await
+            {
+                if reply == "ok" || reply.starts_with("error ") {
+                    return reply;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("host command did not complete");
+    }
+
+    async fn connect_host(addr: SocketAddr) -> tokio::net::TcpStream {
+        for _ in 0..50 {
+            if let Ok(sock) = tokio::net::TcpStream::connect(addr).await {
+                return sock;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("host control did not start");
+    }
+
+    async fn host_command(
+        addr: SocketAddr,
+        key: &[u8; 32],
+        command: &str,
+    ) -> std::io::Result<String> {
+        let mut sock = connect_host(addr).await;
+        sock.write_all(key).await?;
+        sock.write_all(command.as_bytes()).await?;
+        sock.write_all(b"\n").await?;
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            sock.read_exact(&mut byte).await?;
+            if byte[0] == b'\n' {
+                break;
+            }
+            line.push(byte[0]);
+        }
+        String::from_utf8(line)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
     }
 
     #[test]

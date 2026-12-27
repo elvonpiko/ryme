@@ -390,6 +390,7 @@ struct Opened {
     speakers: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     pipe: VoicePipe,
     me: Arc<AtomicU32>,
@@ -523,9 +524,9 @@ fn run(
             } else if !cap_48.is_empty() || skipped > 0 {
                 captured = Instant::now();
             }
-            let mut frames = cap_48.chunks_exact(FRAME);
-            for frame in frames.by_ref() {
-                let frame: &[f32; FRAME] = frame.try_into().expect("one frame");
+            let (frames, rest) = cap_48.as_chunks::<FRAME>();
+            for frame in frames {
+                let frame: &[f32; FRAME] = frame;
                 let how = How {
                     open,
                     held: push,
@@ -535,7 +536,7 @@ fn run(
                 let shown = sender.frame(frame, how, |packet| pipe.send(packet));
                 remember_peak(&peak_out, shown);
             }
-            let rest = frames.remainder().len();
+            let rest = rest.len();
             cap_48.drain(..cap_48.len() - rest);
             tell(&speaking, &mut shown, who, open && sender.talking());
         }
@@ -701,6 +702,7 @@ fn add_tone(mix: &mut [f32], phase: &mut f32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preview_loop(
     stop: Arc<AtomicBool>,
     input: Arc<Mutex<String>>,
@@ -834,6 +836,7 @@ fn spawn_capture(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_playback(
     stop: Arc<AtomicBool>,
     name: Arc<Mutex<String>>,
@@ -859,6 +862,7 @@ fn spawn_playback(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn capture_thread(
     stop: Arc<AtomicBool>,
     mut producer: Producer<f32>,
@@ -943,6 +947,7 @@ fn capture_thread(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn playback_thread(
     stop: Arc<AtomicBool>,
     mut consumer: Consumer<f32>,
@@ -1283,6 +1288,7 @@ fn capture_overrun_total() -> u32 {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 fn capture_thread(
     stop: Arc<AtomicBool>,
     mut producer: Producer<f32>,
@@ -1372,6 +1378,7 @@ struct HeldOutput {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 fn playback_thread(
     stop: Arc<AtomicBool>,
     consumer: Consumer<f32>,
@@ -2231,7 +2238,7 @@ fn device_pairs(input: bool) -> Vec<(String, String)> {
                 pairs.push((pcm.id, pcm.label));
             }
         }
-        return pairs;
+        pairs
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2363,7 +2370,7 @@ fn key_held() -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        return linux_key_held().unwrap_or(false) || evdev_key_held();
+        linux_key_held().unwrap_or(false) || evdev_key_held()
     }
     #[cfg(target_os = "macos")]
     {
@@ -2450,9 +2457,7 @@ impl Evdev {
         if code_now != self.code || epoch != self.epoch {
             self.code = code_now;
             self.epoch = epoch;
-            for hold in &mut self.holds {
-                *hold = 0;
-            }
+            self.holds.fill(0);
         }
         let mut dead = Vec::new();
         for (index, file) in self.files.iter_mut().enumerate() {

@@ -37,6 +37,7 @@ install -m 0644 "$icon" "$stage/ryme-256.png"
 install -m 0644 "$root/LICENSE" "$stage/LICENSE"
 install -m 0644 "$root/THIRD_PARTY_LICENSES" "$stage/THIRD_PARTY_LICENSES"
 install -m 0644 "$root/fonts/SpaceGrotesk-OFL.txt" "$stage/SpaceGrotesk-OFL.txt"
+install -m 0644 "$root/crates/opusic-sys/opus/COPYING" "$stage/Opus-COPYING"
 install -m 0644 "$root/packaging/arch/ryme.install" "$stage/ryme.install"
 
 (

@@ -39,6 +39,7 @@ Source: "stage\ryme.exe"; DestDir: "{app}"; DestName: "ryme.exe"; Flags: ignorev
 Source: "stage\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\THIRD_PARTY_LICENSES"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\SpaceGrotesk-OFL.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "stage\Opus-COPYING"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
 [Icons]

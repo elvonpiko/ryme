@@ -48,3 +48,21 @@ jobs:
           cache-on-failure: true
       - name: test everything
         run: cargo test --workspace --locked
+
+  lint:
+    needs: [test, client]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: desktop libraries
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libxcb1-dev libasound2-dev
+      - name: format
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings

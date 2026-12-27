@@ -105,31 +105,22 @@ fn dock() -> Result<Tray, String> {
             .override_redirect(1)
             .background_pixel(screen.black_pixel)
             .colormap(colormap)
-            .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::STRUCTURE_NOTIFY),
+            .event_mask(
+                EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::STRUCTURE_NOTIFY,
+            ),
     )
     .map_err(|err| err.to_string())?
     .check()
     .map_err(|err| err.to_string())?;
 
     let xembed = intern(&conn, b"_XEMBED_INFO")?;
-    conn.change_property32(
-        PropMode::REPLACE,
-        icon,
-        xembed,
-        xembed,
-        &[1, XEMBED_MAPPED],
-    )
-    .map_err(|err| err.to_string())?
-    .check()
-    .map_err(|err| err.to_string())?;
+    conn.change_property32(PropMode::REPLACE, icon, xembed, xembed, &[1, XEMBED_MAPPED])
+        .map_err(|err| err.to_string())?
+        .check()
+        .map_err(|err| err.to_string())?;
 
     let opcode = intern(&conn, b"_NET_SYSTEM_TRAY_OPCODE")?;
-    let dock = ClientMessageEvent::new(
-        32,
-        tray,
-        opcode,
-        [0, SYSTEM_TRAY_REQUEST_DOCK, icon, 0, 0],
-    );
+    let dock = ClientMessageEvent::new(32, tray, opcode, [0, SYSTEM_TRAY_REQUEST_DOCK, icon, 0, 0]);
     conn.send_event(false, tray, EventMask::NO_EVENT, dock)
         .map_err(|err| err.to_string())?
         .check()
@@ -391,7 +382,9 @@ fn decode_icon() -> Result<(u32, u32, Vec<u8>), String> {
     let rgba = match info.color_type {
         png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
         png::ColorType::Rgb => buf[..info.buffer_size()]
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|px| [px[0], px[1], px[2], 255])
             .collect(),
         other => return Err(format!("icon color {other:?}")),

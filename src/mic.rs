@@ -147,11 +147,8 @@ impl Mic {
         let level = rms(&pcm);
         let noticed = self.notice.tick(speech, level, tone);
         // A fan is not a quiet talker. Following it would turn the room back up.
-        self.level.run(
-            &mut pcm,
-            level,
-            speech > 0.8 && how.keep > 0.99 && !tone,
-        );
+        self.level
+            .run(&mut pcm, level, speech > 0.8 && how.keep > 0.99 && !tone);
         self.limiter.run(&mut pcm);
         let shown = peak(&pcm);
 

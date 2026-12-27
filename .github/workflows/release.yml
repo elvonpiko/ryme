@@ -32,7 +32,6 @@ jobs:
         run: |
           link=$(ip -o route get 1.1.1.1 | awk '{print $5; exit}')
           sudo resolvectl dns "$link" 1.1.1.1 8.8.8.8 || true
-          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | sudo tee /etc/resolv.conf >/dev/null
           for attempt in 1 2 3 4 5; do
             sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }} && exit 0
             sleep 20
@@ -87,7 +86,6 @@ jobs:
         run: |
           link=$(ip -o route get 1.1.1.1 | awk '{print $5; exit}')
           sudo resolvectl dns "$link" 1.1.1.1 8.8.8.8 || true
-          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | sudo tee /etc/resolv.conf >/dev/null
           for attempt in 1 2 3 4 5; do
             sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }} && exit 0
             sleep 20
@@ -116,7 +114,14 @@ jobs:
           Copy-Item LICENSE packaging\windows\stage\LICENSE
           Copy-Item THIRD_PARTY_LICENSES packaging\windows\stage\THIRD_PARTY_LICENSES
           Copy-Item fonts\SpaceGrotesk-OFL.txt packaging\windows\stage\SpaceGrotesk-OFL.txt
-          curl.exe -fsSL -o packaging\windows\stage\vc_redist.x64.exe https://aka.ms/vs/17/release/vc_redist.x64.exe
+          Copy-Item crates\opusic-sys\opus\COPYING packaging\windows\stage\Opus-COPYING
+          $redist = "packaging\windows\stage\vc_redist.x64.exe"
+          curl.exe -fsSL -o $redist https://download.visualstudio.microsoft.com/download/pr/73aabf2e-9532-4f68-99f7-3247081a619c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe
+          $expected = "cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b"
+          $actual = (Get-FileHash -Path $redist -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "vc_redist.x64.exe SHA-256 mismatch: got $actual"
+          }
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             $found = Get-ChildItem "C:\Program Files*" -Recurse -Filter ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -253,7 +258,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          fallback="Windows setup, Mac disk images, a Debian package, and an Arch package. Server builds for Linux and the Raspberry Pi."
+          version="${GITHUB_REF_NAME#v}"
+          awk -v version="$version" '
+            $0 == "## " version { found=1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > "$notes_file"
+          if ! grep -q '[^[:space:]]' "$notes_file"; then
+            printf '%s\n' "$fallback" > "$notes_file"
+          fi
           gh release create "${{ github.ref_name }}" dist/* \
             --repo "${{ github.repository }}" \
             --title "${{ github.ref_name }}" \
-            --notes "Windows setup, Mac disk images, a Debian package, and an Arch package. Server builds for Linux and the Raspberry Pi."
+            --notes-file "$notes_file"

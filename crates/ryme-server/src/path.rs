@@ -45,10 +45,10 @@ pub async fn relay(server: SocketAddr, path: Path) -> SocketAddr {
             let Ok((n, from)) = front.recv_from(&mut buf).await else {
                 continue;
             };
-            if !lanes.contains_key(&from) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = lanes.entry(from) {
                 let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
                 back.connect(server).await.unwrap();
-                lanes.insert(from, lane(Arc::clone(&back), None));
+                slot.insert(lane(Arc::clone(&back), None));
                 let down = lane(Arc::clone(&front), Some(from));
                 let dice = Arc::clone(&dice);
                 tokio::spawn(async move {

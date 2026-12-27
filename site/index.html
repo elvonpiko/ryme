@@ -13,13 +13,15 @@
 <meta property="og:url" content="https://ryme.chat/">
 <meta property="og:title" content="Ryme — voice chat, stripped to the wire">
 <meta property="og:description" content="Self-hosted voice for a few people. No accounts. One invite. Opus over QUIC, with TCP when UDP does not answer.">
-<meta property="og:image" content="https://ryme.chat/og.png">
+<meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Ryme — voice chat, stripped to the wire">
 <meta name="twitter:description" content="Self-hosted voice for a few people. No accounts. One invite. Opus over QUIC, with TCP when UDP does not answer.">
-<meta name="twitter:image" content="https://ryme.chat/og.png">
+<meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
+<meta property="og:image:alt" content="Ryme, voice chat stripped to the wire">
+<meta name="twitter:image:alt" content="Ryme, voice chat stripped to the wire">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -29,7 +31,11 @@
   "applicationCategory": "CommunicationApplication",
   "operatingSystem": "Windows, macOS, Linux",
   "description": "Self-hosted voice for a few people. No accounts. One invite. Opus over QUIC, with TLS on the same TCP port when UDP does not answer.",
-  "softwareVersion": "0.1.50",
+  "softwareVersion": "0.1.51",
+  "license": "https://github.com/elvonpiko/ryme/blob/main/LICENSE",
+  "codeRepository": "https://github.com/elvonpiko/ryme",
+  "downloadUrl": "https://github.com/elvonpiko/ryme/releases/latest",
+  "isAccessibleForFree": true,
   "offers": {
     "@type": "Offer",
     "price": "0",
@@ -37,25 +43,27 @@
   }
 }
 </script>
-<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
 @font-face {
   font-family: "Space Grotesk";
-  src: url("fonts/SpaceGrotesk-Regular.ttf") format("truetype");
+  src: url("/fonts/SpaceGrotesk-Regular.ttf") format("truetype");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: "Space Grotesk";
-  src: url("fonts/SpaceGrotesk-Medium.ttf") format("truetype");
+  src: url("/fonts/SpaceGrotesk-Medium.ttf") format("truetype");
   font-weight: 500;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: "Space Grotesk";
-  src: url("fonts/SpaceGrotesk-Bold.ttf") format("truetype");
+  src: url("/fonts/SpaceGrotesk-Bold.ttf") format("truetype");
   font-weight: 700;
   font-style: normal;
   font-display: swap;
@@ -137,7 +145,7 @@ nav {
   gap: 7px;
   height: 32px;
   padding: 0 12px;
-  border: 1px solid #4a4e57;
+  border: 1px solid #6d727c;
   border-radius: 8px;
   color: #e7e8eb;
   font-size: 13px;
@@ -239,7 +247,7 @@ h1 {
 }
 .more { margin: 16px 0 0; }
 .get { margin: 22px 0 0; }
-.choices { display: flex; flex-wrap: nowrap; gap: 8px; }
+.choices { display: flex; flex-wrap: wrap; gap: 8px; }
 .choices .pill { min-width: 0; padding: 0 12px; white-space: nowrap; }
 .more a {
   color: #8d9199;
@@ -260,6 +268,15 @@ h1 {
   width: 100%;
   height: auto;
   filter: drop-shadow(0 24px 40px rgba(0, 0, 0, 0.35));
+}
+.slint-badge {
+  display: inline-block;
+  margin: 22px 0 0;
+}
+.slint-badge img {
+  display: block;
+  width: 132px;
+  height: auto;
 }
 .card {
   position: absolute;
@@ -316,7 +333,7 @@ h1 {
 }
 .field {
   height: 36px;
-  border: 1px solid #4a4e57;
+  border: 1px solid #6d727c;
   border-radius: 8px;
   margin-bottom: 14px;
   padding: 0 12px;
@@ -328,6 +345,8 @@ h1 {
 .card-join { position: absolute; left: 22px; bottom: 16px; }
 .paths { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 28px; }
 .quiet-line { margin: 14px 0 0; max-width: 640px; color: #8d9199; font-size: 13px; line-height: 1.45; }
+.quiet-line a { text-decoration: underline; text-underline-offset: 3px; }
+.quiet-line a:hover { color: #e7e8eb; }
 .bench .fine + .fine { border-top: 0; padding-top: 0; }
 .room-name { margin: 2px 0 0; color: #e7e8eb; font-size: 21px; font-weight: 700; letter-spacing: -0.3px; }
 .room-status { margin: 2px 0 18px; color: #8d9199; font-size: 13px; }
@@ -340,7 +359,7 @@ h1 {
   height: 48px;
   margin: 0 auto 6px;
   border-radius: 24px;
-  border: 1.5px solid #4a4e57;
+  border: 1.5px solid #6d727c;
   color: #e7e8eb;
   font-size: 16px;
   font-weight: 600;
@@ -404,6 +423,26 @@ body.invited #why,
 body.invited #host { display: none; }
 
 section { position: relative; padding: 28px 0 88px; }
+.features {
+  margin: 18px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+  color: #e7e8eb;
+  font-size: 15px;
+}
+.features li::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 10px;
+  border-radius: 50%;
+  background: #D9F078;
+  vertical-align: middle;
+}
+.kicker a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
 .kicker {
   margin: 0 0 8px;
   color: #8d9199;
@@ -433,7 +472,7 @@ h2 {
   width: min(640px, 100%);
   padding: 10px 10px 10px 16px;
   background: #17191d;
-  border: 1px solid #4a4e57;
+  border: 1px solid #6d727c;
   border-radius: 14px;
 }
 .install code {
@@ -454,7 +493,7 @@ h2 {
 }
 .platform {
   background: #17191d;
-  border: 1px solid #4a4e57;
+  border: 1px solid #6d727c;
   border-radius: 16px;
   padding: 22px;
   min-height: 148px;
@@ -497,7 +536,7 @@ h2 {
 .bench {
   margin-top: 28px;
   background: #17191d;
-  border: 1px solid #4a4e57;
+  border: 1px solid #6d727c;
   border-top: 3px solid #D9F078;
   border-radius: 18px;
   overflow: hidden;
@@ -517,7 +556,7 @@ h2 {
   font-weight: 500;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  border-bottom: 1px solid #4a4e57;
+  border-bottom: 1px solid #6d727c;
 }
 .bench thead th.n, .bench td {
   text-align: right;
@@ -600,7 +639,7 @@ footer a:hover { color: #e7e8eb; }
 </style>
 </head>
 <body>
-<a class="skip" href="#how">Skip to content</a>
+<a class="skip" href="#main">Skip to content</a>
 <div class="sky" aria-hidden="true">
   <div class="moon"></div>
   <i style="left:8%;top:16%;opacity:.45"></i>
@@ -621,6 +660,7 @@ footer a:hover { color: #e7e8eb; }
 </div>
 
 <div class="wrap">
+  <main id="main">
   <nav>
     <a class="brand" href="#top">
       <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
@@ -642,41 +682,42 @@ footer a:hover { color: #e7e8eb; }
     <span class="twinkle t1" aria-hidden="true"></span>
     <span class="twinkle t2" aria-hidden="true"></span>
     <div>
-      <p class="kicker">Open source · Rust and Slint · Self-hosted</p>
+      <p class="kicker"><a href="https://github.com/elvonpiko/ryme">Open source</a> · <a href="https://github.com/elvonpiko/ryme/blob/main/LICENSE">MIT</a> · Rust and Slint · Self-hosted</p>
       <h1 id="hero-title">Voice chat, stripped to the wire.</h1>
       <p class="lede" id="hero-lede">A small voice app for a few people. No accounts, no channel trees, no Electron. One server, one invite, Opus over QUIC. If UDP does not answer, the same port takes TLS.</p>
       <div class="paths">
         <a class="pill fill" id="hero-primary" href="#clients">Download client</a>
         <a class="pill line" id="hero-secondary" href="/docs/">Self-host</a>
       </div>
+      <p class="quiet-line" id="beta-note">Early beta. <a href="/docs/clients">Known limits</a></p>
       <p class="quiet-line" id="invite-note" hidden></p>
-      <p class="get" id="invite-copy-row" hidden><button class="pill line" type="button" id="copy-invite">Copy invite</button></p>
+      <p class="get" id="invite-copy-row" hidden><button class="pill line" type="button" id="copy-invite" aria-live="polite">Copy invite</button></p>
     </div>
     <div class="card-fit">
-      <img class="shot" src="app.png" width="384" height="290" alt="Ryme after connecting, showing Room 1 and Room 2 before a click">
+      <img class="shot" src="/app.png?v=20261227" width="384" height="290" alt="Ryme after connecting, showing Room 1 and Room 2 before a click">
     </div>
   </header>
 
   <section id="how">
-    <p class="kicker">The shape of it</p>
+    <h2>How it works</h2>
     <div class="notes">
       <div>
-        <h3>01 · What stays</h3>
+        <h3>What is kept</h3>
         <p>No accounts and no saved invite list. The app keeps the current invite, the room, and the mic settings on this computer. Voice is not stored. The server logs who was admitted. Chat stays while someone is still connected, and is replayed on join, until the last person leaves.</p>
       </div>
       <div>
-        <h3>02 · The link is the key</h3>
+        <h3>The invite is the key</h3>
         <p>The first start prints one <code>https://ryme.chat/#…</code> invite. It pins the server’s certificate. You run that server, so the call is not handed to a relay. Encryption ends at that server. People in the room are not end-to-end encrypted to each other. Click the invite, or paste it, then pick a room. There is no account and no certificate wizard.</p>
       </div>
       <div>
-        <h3>03 · Built to stay small</h3>
+        <h3>A small native app</h3>
         <p>Rust, and a native Slint window. Voice is 48 kHz Opus. QUIC carries each packet on its own. When that does not answer, TLS on the same TCP port does.</p>
       </div>
     </div>
   </section>
 
   <section id="why">
-    <p class="kicker">Why Ryme</p>
+    <h2>Why Ryme</h2>
     <div class="notes">
       <div>
         <h3>Discord, TeamSpeak</h3>
@@ -687,16 +728,31 @@ footer a:hover { color: #e7e8eb; }
         <p>Serious audio, and a certificate step, and a channel tree the room has to live inside.</p>
       </div>
       <div>
+        <h3>Element, Matrix</h3>
+        <p>A homeserver account, chat, and rooms. Calls are usually WebRTC in the client.</p>
+      </div>
+      <div>
+        <h3>WebRTC</h3>
+        <p>The usual browser call stack. Crossing NAT often needs STUN or TURN.</p>
+      </div>
+      <div>
         <h3>Ryme</h3>
         <p>One server binary. One native client. Open the link, pick a room, and talk.</p>
       </div>
     </div>
+    <p class="section-copy">Ryme leaves out video, screen share, phones, saved chat history, and roles. A room is for talking.</p>
   </section>
 
   <section id="call">
     <p class="kicker">The call</p>
     <h2>Speech stays with the talker.</h2>
-    <p class="section-copy">Voice is 48 kHz Opus. A late packet is skipped instead of played behind the conversation. Soften noise uses RNNoise on this computer. Mute, deafen, push-to-talk, and text chat are on the same card.</p>
+    <p class="section-copy">Voice is 48 kHz Opus. A late packet is skipped instead of played behind the conversation. Soften noise uses RNNoise on this computer. Mute, deafen, push-to-talk, and text chat are in the same window.</p>
+    <ul class="features">
+      <li>Text chat while someone is still in the room</li>
+      <li>Push-to-talk, mute, and deafen</li>
+      <li>RNNoise noise removal on this computer</li>
+      <li>QUIC first, then TLS on the same port</li>
+    </ul>
     <p class="fine">The automated call test sends one talker to one listener over a path with 25 ms of delay, 8 ms of jitter, and 2% loss, then checks that the heard speech still matches what was said.</p>
   </section>
 
@@ -704,7 +760,7 @@ footer a:hover { color: #e7e8eb; }
     <span class="twinkle t4" aria-hidden="true"></span>
     <p class="kicker">Download</p>
     <h2>The client for this computer.</h2>
-    <p class="section-copy">Windows, Mac, and Linux. Phones and tablets are not supported. This release is 0.1.50, an early beta. The client and the server have to be the same version.</p>
+    <p class="section-copy">Windows, Mac, and Linux. Phones and tablets are not supported. This release is 0.1.51, an early beta. The client and the server have to be the same version. <a href="https://github.com/elvonpiko/ryme/blob/main/CHANGELOG.md">Changelog</a>.</p>
     <p class="get"><a class="pill fill" id="your-dl" href="/docs/clients">Download for this computer</a></p>
     <p class="quiet-line" id="dl-note"></p>
     <div class="platforms">
@@ -727,16 +783,19 @@ footer a:hover { color: #e7e8eb; }
         </div>
       </article>
     </div>
+    <a class="slint-badge" href="https://slint.dev">
+      <img src="/made-with-slint.svg" width="212" height="97" alt="Made with Slint">
+    </a>
   </section>
 
   <section id="host">
     <span class="twinkle t3" aria-hidden="true"></span>
     <p class="kicker">Host</p>
     <h2>One command installs the server.</h2>
-    <p class="section-copy">Linux, including a Pi. The script installs the binary. Docker is the other way, on the <a href="/docs/docker">Docker page</a>.</p>
+    <p class="section-copy">Linux, including a Pi. The script checks the Ed25519 signature and the SHA-256 checksum, then installs the binary. It needs <code>curl</code>, <code>openssl</code>, <code>python3</code>, and <code>sha256sum</code>. Docker is the other way, on the <a href="/docs/docker">Docker page</a>.</p>
     <div class="install">
-      <code id="cmd">curl -fsSL https://ryme.chat/install | bash</code>
-      <button class="pill fill" type="button" id="copy">Copy</button>
+      <code id="cmd">curl -fsSL https://ryme.chat/install | sh</code>
+      <button class="pill fill" type="button" id="copy" aria-live="polite">Copy</button>
     </div>
     <ol class="host-steps">
       <li><strong>Install</strong> with the command, or use <a href="/docs/docker">Docker</a>.</li>
@@ -745,6 +804,7 @@ footer a:hover { color: #e7e8eb; }
       <li><strong>Open the <code>https://ryme.chat/#…</code> line</strong> on another computer, or paste it into the client.</li>
     </ol>
   </section>
+  </main>
 
   <footer>
     <a class="brand" href="/">

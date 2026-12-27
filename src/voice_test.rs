@@ -100,7 +100,7 @@ pub const OPEN: How = How {
 };
 
 fn frames(pcm: &[f32]) -> impl Iterator<Item = [f32; FRAME]> + '_ {
-    pcm.chunks_exact(FRAME).map(|part| part.try_into().unwrap())
+    pcm.as_chunks::<FRAME>().0.iter().copied()
 }
 
 /// Packets, each with the frame it was sent in.
@@ -405,8 +405,13 @@ fn listen(input: &[f32], packets: &[(usize, Vec<u8>)], net: &Net) -> Heard {
 
 /// Find each syllable of the input in the output.
 fn behind(input: &[f32], out: &[f32], delay: f64) -> (f64, f64) {
-    let thin =
-        |pcm: &[f32]| -> Vec<f32> { pcm.chunks_exact(8).map(|part| part.iter().sum()).collect() };
+    let thin = |pcm: &[f32]| -> Vec<f32> {
+        pcm.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|part| part.iter().sum())
+            .collect()
+    };
     let (input, out) = (thin(input), thin(out));
     // Six samples to the millisecond.
     let mut lags = Vec::new();

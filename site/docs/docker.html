@@ -12,12 +12,18 @@
 <meta property="og:url" content="https://ryme.chat/docs/docker">
 <meta property="og:title" content="Docker — Ryme">
 <meta property="og:description" content="Run the Ryme server in Docker. UDP and TCP 1542, one invite, the certificate kept in a volume.">
-<meta property="og:image" content="https://ryme.chat/og.png">
+<meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Ryme, voice chat stripped to the wire">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Docker — Ryme">
 <meta name="twitter:description" content="Run the Ryme server in Docker. UDP and TCP 1542, one invite, the certificate kept in a volume.">
-<meta name="twitter:image" content="https://ryme.chat/og.png">
+<meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
+<meta name="twitter:image:alt" content="Ryme, voice chat stripped to the wire">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/docs.css">
 </head>
 <body>
@@ -53,7 +59,7 @@
     <article class="prose" id="content">
       <h1>Docker</h1>
       <p class="lede">Pull the image and start. Friends still download the client from this site.</p>
-      <p>The image is <a href="https://github.com/elvonpiko/ryme/pkgs/container/ryme-server">ghcr.io/elvonpiko/ryme-server</a>. <code>0.1.50</code> is this release. It listens on UDP and TCP 1542, and it does not keep running as root. The invite stays in a volume. Open both protocols on the router and the cloud firewall. A TCP connection alone cannot show that UDP failed.</p>
+      <p>The image is <a href="https://github.com/elvonpiko/ryme/pkgs/container/ryme-server">ghcr.io/elvonpiko/ryme-server</a>. <code>0.1.51</code> is this release. It listens on UDP and TCP 1542, and it does not keep running as root. The invite stays in a volume. Open both protocols on the router and the cloud firewall. A TCP connection alone cannot show that UDP failed.</p>
       <h2>A public address</h2>
       <p>Use the machine’s IP, or a domain that points at it. Open <a href="/docs/reach">UDP and TCP 1542</a>, then:</p>
       <pre><code>mkdir ryme &amp;&amp; cd ryme
@@ -76,14 +82,26 @@ docker compose logs ryme</code></pre>
       <h2>Rooms and a new invite</h2>
       <p>The volume holds a <code>channels</code> file next to the key. One room name per line. A new volume starts with Room 1 and Room 2. Restart after you edit the file.</p>
       <p>To retire a leaked link, run once with <code>--new-invite</code>. Old links stop. The certificate stays, and the log prints the new link.</p>
-      <p>The same container can refuse a guest. The server has to be up. <code>--lock</code> refuses new people, and someone already in can reconnect. <code>--drop</code> ends the session whose <code>user_id</code> is in the log. <code>--ban</code> refuses the 16 hex digits on the <code>admitted</code> line until <code>--unban</code>.</p>
+      <p>The same container can refuse a guest. The server has to be up. <code>--lock</code> refuses new people, and someone already in can reconnect. <code>--drop</code> ends the session whose <code>user_id</code> is in the log. The card is the 16 hex digits on that <code>admitted</code> line. It is a client-supplied id for this server, not a cryptographic identity. <code>--ban</code> refuses that card until <code>--unban</code>. <code>--new-invite</code> retires the old link and leaves people already connected in place.</p>
       <pre><code>docker compose exec ryme ryme-server --lock
 docker compose exec ryme ryme-server --drop 4
 docker compose exec ryme ryme-server --ban 0123456789abcdef</code></pre>
       <pre><code>docker compose stop
 docker compose run --rm --service-ports ryme --new-invite
 docker compose up -d</code></pre>
-      <p>The <a href="https://github.com/elvonpiko/ryme/blob/v0.1.50/Dockerfile">Dockerfile</a> is the recipe the image uses. Anyone who can read <code>key.der</code> can pretend to be the server. Leave the volume on this machine.</p>
+      <h2>Upgrade and backup</h2>
+      <p>The client and the server have to be the same version. Put the new tag in <code>compose.yaml</code>, then:</p>
+      <pre><code>docker compose pull
+docker compose up -d</code></pre>
+      <p>The volume holds the certificate, invite, host key, and rooms. Stop the server and copy that volume. If this directory is named <code>ryme</code>, the volume is <code>ryme_ryme-data</code>.</p>
+      <pre><code>docker compose stop
+docker run --rm -v ryme_ryme-data:/from -v "$PWD":/to alpine tar -C /from -czf /to/ryme-data.tgz .
+docker compose start</code></pre>
+      <p>To restore, stop the server, replace the volume contents from that archive, and start again.</p>
+      <pre><code>docker compose stop
+docker run --rm -v ryme_ryme-data:/to -v "$PWD":/from alpine tar -C /to -xzf /from/ryme-data.tgz
+docker compose start</code></pre>
+      <p>The <a href="https://github.com/elvonpiko/ryme/blob/v0.1.51/Dockerfile">Dockerfile</a> is the recipe the image uses. Anyone who can read <code>key.der</code> can pretend to be the server. Leave the volume on this machine.</p>
     </article>
   </div>
   <footer>

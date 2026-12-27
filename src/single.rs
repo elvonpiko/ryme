@@ -64,11 +64,11 @@ pub fn release() {
 fn own(handoff: bool) -> bool {
     #[cfg(windows)]
     {
-        return win_primary(handoff);
+        win_primary(handoff)
     }
     #[cfg(unix)]
     {
-        return unix_primary(handoff);
+        unix_primary(handoff)
     }
     #[cfg(not(any(windows, unix)))]
     {

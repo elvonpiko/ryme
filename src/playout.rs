@@ -508,11 +508,11 @@ impl Speakers {
         let Ok(voice) = decode_voice(packet) else {
             return;
         };
-        if !self.all.contains_key(&voice.speaker) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.all.entry(voice.speaker) {
             let Some(fresh) = Playout::new(arrived) else {
                 return;
             };
-            self.all.insert(voice.speaker, fresh);
+            slot.insert(fresh);
         }
         if let Some(playout) = self.all.get_mut(&voice.speaker) {
             playout.push(arrived, voice);

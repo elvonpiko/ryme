@@ -179,7 +179,7 @@ mod tests {
             payload: vec![0; 4],
         })
         .unwrap();
-        bytes.extend(std::iter::repeat(0).take(MAX_VOICE_PAYLOAD));
+        bytes.extend(std::iter::repeat_n(0, MAX_VOICE_PAYLOAD));
         assert_eq!(decode_voice(&bytes).unwrap_err(), ProtoError::TooLarge);
     }
 

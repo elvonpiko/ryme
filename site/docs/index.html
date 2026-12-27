@@ -12,12 +12,18 @@
 <meta property="og:url" content="https://ryme.chat/docs/">
 <meta property="og:title" content="Introduction — Ryme">
 <meta property="og:description" content="Ryme is self-hosted voice for a few people. One server, one invite, Opus over QUIC, and TLS on the same port when UDP does not answer.">
-<meta property="og:image" content="https://ryme.chat/og.png">
+<meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Ryme, voice chat stripped to the wire">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Introduction — Ryme">
 <meta name="twitter:description" content="Ryme is self-hosted voice for a few people. One server, one invite, Opus over QUIC, and TLS on the same port when UDP does not answer.">
-<meta name="twitter:image" content="https://ryme.chat/og.png">
+<meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
+<meta name="twitter:image:alt" content="Ryme, voice chat stripped to the wire">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/docs.css">
 </head>
 <body>
@@ -60,7 +66,7 @@
         <li>The call is QUIC. Each voice packet is its own datagram, so one loss does not hold the next packet.</li>
         <li>If QUIC has not finished after 300 ms, the client also tries TLS on the same TCP port and the same certificate.</li>
         <li>The invite pins that certificate. There is no account and no certificate authority.</li>
-        <li>The window is a native Slint card. Encryption ends at the server. You run that server, and the invite pins its certificate, so there is no relay in the middle. People in the room are not end-to-end encrypted to each other.</li>
+        <li>The client is a native Slint window. Encryption ends at the server. You run that server, and the invite pins its certificate, so there is no relay in the middle. People in the room are not end-to-end encrypted to each other.</li>
       </ul>
       <h2>Start</h2>
       <p>On a Linux machine with a public address, Docker is the short path. Open UDP and TCP 1542, then:</p>

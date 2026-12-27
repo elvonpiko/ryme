@@ -17,11 +17,23 @@
 
 /og.png
   ! Cache-Control
-  Cache-Control: public, max-age=14400, must-revalidate
+  Cache-Control: public, max-age=60, must-revalidate
 
 /app.png
   ! Cache-Control
-  Cache-Control: public, max-age=14400, must-revalidate
+  Cache-Control: public, max-age=60, must-revalidate
+
+/favicon.png
+  ! Cache-Control
+  Cache-Control: public, max-age=604800, must-revalidate
+
+/made-with-slint.svg
+  ! Cache-Control
+  Cache-Control: public, max-age=604800, must-revalidate
+
+/apple-touch-icon.png
+  ! Cache-Control
+  Cache-Control: public, max-age=604800, must-revalidate
 
 /robots.txt
   ! Cache-Control
@@ -29,7 +41,7 @@
 
 /fonts/*.ttf
   ! Cache-Control
-  Cache-Control: public, max-age=14400, must-revalidate
+  Cache-Control: public, max-age=604800, must-revalidate
 
 /install
   Content-Type: text/plain; charset=utf-8

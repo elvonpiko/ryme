@@ -341,56 +341,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse;
-
-    #[test]
-    fn an_older_session_stays_quiet_about_the_microphone() {
-        let saved = parse("v1\nMara\nryme://127.0.0.1:1542/#ab\nLobby\n1\n1\n").unwrap();
-        assert!(!saved.muted);
-        assert!(!saved.deaf);
-        assert!(!saved.ptt);
-        assert!(saved.denoise);
-    }
-
-    #[test]
-    fn microphone_switches_roundtrip() {
-        let saved = parse("v1\nMara\nryme://h:1/#ab\nRanked\n1\n0\n1\n0\n1\n").unwrap();
-        assert!(saved.muted);
-        assert!(!saved.deaf);
-        assert!(saved.ptt);
-        assert!(!saved.denoise);
-        assert_eq!(saved.channel, "Ranked");
-    }
-
-    #[test]
-    fn a_server_card_is_not_the_global_card_and_changes_with_the_server() {
-        let home = [1u8; 32];
-        let other = [2u8; 32];
-        let first = super::card_for(&home);
-        let second = super::card_for(&other);
-        assert_ne!(first, 0);
-        assert_ne!(second, 0);
-        assert_ne!(first, second);
-        assert_eq!(first, super::card_for(&home));
-        assert_ne!(first, super::card());
-    }
-
-    #[test]
-    fn hmac_sha256_matches_the_known_answer() {
-        let digest = super::hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog");
-        assert_eq!(
-            digest,
-            [
-                0xf7, 0xbc, 0x83, 0xf4, 0x30, 0x53, 0x84, 0x24, 0xb1, 0x32, 0x98, 0xe6, 0xaa, 0x6f,
-                0xb1, 0x43, 0xef, 0x4d, 0x59, 0xa1, 0x49, 0x46, 0x17, 0x59, 0x97, 0x47, 0x9d, 0xbc,
-                0x2d, 0x1a, 0x3c, 0xd8,
-            ]
-        );
-    }
-}
-
 pub struct AudioPref {
     pub input: String,
     pub output: String,
@@ -527,4 +477,54 @@ fn temp_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".tmp");
     path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn an_older_session_stays_quiet_about_the_microphone() {
+        let saved = parse("v1\nMara\nryme://127.0.0.1:1542/#ab\nLobby\n1\n1\n").unwrap();
+        assert!(!saved.muted);
+        assert!(!saved.deaf);
+        assert!(!saved.ptt);
+        assert!(saved.denoise);
+    }
+
+    #[test]
+    fn microphone_switches_roundtrip() {
+        let saved = parse("v1\nMara\nryme://h:1/#ab\nRanked\n1\n0\n1\n0\n1\n").unwrap();
+        assert!(saved.muted);
+        assert!(!saved.deaf);
+        assert!(saved.ptt);
+        assert!(!saved.denoise);
+        assert_eq!(saved.channel, "Ranked");
+    }
+
+    #[test]
+    fn a_server_card_is_not_the_global_card_and_changes_with_the_server() {
+        let home = [1u8; 32];
+        let other = [2u8; 32];
+        let first = super::card_for(&home);
+        let second = super::card_for(&other);
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        assert_ne!(first, second);
+        assert_eq!(first, super::card_for(&home));
+        assert_ne!(first, super::card());
+    }
+
+    #[test]
+    fn hmac_sha256_matches_the_known_answer() {
+        let digest = super::hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog");
+        assert_eq!(
+            digest,
+            [
+                0xf7, 0xbc, 0x83, 0xf4, 0x30, 0x53, 0x84, 0x24, 0xb1, 0x32, 0x98, 0xe6, 0xaa, 0x6f,
+                0xb1, 0x43, 0xef, 0x4d, 0x59, 0xa1, 0x49, 0x46, 0x17, 0x59, 0x97, 0x47, 0x9d, 0xbc,
+                0x2d, 0x1a, 0x3c, 0xd8,
+            ]
+        );
+    }
 }

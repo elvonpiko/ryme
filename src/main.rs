@@ -91,10 +91,10 @@ fn main() -> Result<(), slint::PlatformError> {
     // the desktop id instead. Other desktops keep Slint's tray.
     #[cfg(target_os = "linux")]
     {
-        return match linux_tray::install(shutdown) {
+        match linux_tray::install(shutdown) {
             Ok(()) => slint::run_event_loop_until_quit(),
             Err(shutdown) => keep_in_tray(&ui, shutdown),
-        };
+        }
     }
     #[cfg(not(target_os = "linux"))]
     keep_in_tray(&ui, shutdown)

@@ -238,6 +238,7 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
     ui.set_speakerphone(audio.speakerphone);
     ui.set_input_name(short_device(&audio.input, true).into());
     ui.set_output_name(short_device(&audio.output, false).into());
+    ui.set_can_update(cfg!(not(feature = "no-self-update")));
     local::forget_servers();
     let staged = local::take_staged_invite();
     let slot = Arc::new(Mutex::new(Slot {
@@ -623,7 +624,7 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            if ui.get_confirming() || ui.get_update_busy() {
+            if !ui.get_can_update() || ui.get_confirming() || ui.get_update_busy() {
                 return;
             }
             if !ui.get_update_label().is_empty() {
@@ -1641,6 +1642,7 @@ fn toast(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remember(
     name: &str,
     invite: &str,

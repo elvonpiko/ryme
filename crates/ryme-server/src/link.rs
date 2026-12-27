@@ -157,7 +157,7 @@ pub struct VoiceQueue {
 }
 
 impl VoiceQueue {
-    pub async fn send(&self, packet: Vec<u8>) -> Result<(), ()> {
+    pub async fn send(&self, packet: Vec<u8>) -> Result<(), LinkError> {
         match &self.inner {
             Outbox::Fresh(tx) => {
                 tx.offer(packet);
@@ -371,7 +371,7 @@ enum Opened {
     },
     /// TCP answered first. `quic` is still dialing.
     Tcp {
-        stream: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+        stream: Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
         quic: tokio::task::JoinHandle<Result<(quinn::Endpoint, quinn::Connection), LinkError>>,
     },
 }
@@ -489,7 +489,7 @@ pub async fn connect_room(
             }
             Ok(Opened::Tcp { stream, quic }) => {
                 let live =
-                    finish_tcp(stream, name, card, parsed.pass, resume, room.clone()).await?;
+                    finish_tcp(*stream, name, card, parsed.pass, resume, room.clone()).await?;
                 let link = live.link.clone();
                 tokio::spawn(pursue_quic(
                     addr,
@@ -552,7 +552,7 @@ async fn open(addr: SocketAddr, fingerprint: [u8; 32]) -> Result<Opened, LinkErr
                     Ok(Ok(stream)) => {
                         diag(addr, "tcp", "ok", tcp_started.elapsed().as_millis());
                         Ok(Opened::Tcp {
-                            stream,
+                            stream: Box::new(stream),
                             quic: tokio::spawn(async { Err(err) }),
                         })
                     }
@@ -570,7 +570,10 @@ async fn open(addr: SocketAddr, fingerprint: [u8; 32]) -> Result<Opened, LinkErr
             Ok(Ok(stream)) => {
                 diag(addr, "tcp", "ok", tcp_started.elapsed().as_millis());
                 diag(addr, "quic", "pending", quic_started.elapsed().as_millis());
-                Ok(Opened::Tcp { stream, quic })
+                Ok(Opened::Tcp {
+                    stream: Box::new(stream),
+                    quic,
+                })
             }
             Ok(Err(LinkError::Pin)) => {
                 quic.abort();
@@ -608,6 +611,7 @@ async fn open(addr: SocketAddr, fingerprint: [u8; 32]) -> Result<Opened, LinkErr
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seat(
     cmd: UnboundedSender<Cmd>,
     events: UnboundedSender<Event>,
@@ -681,21 +685,21 @@ async fn finish_quic(
         _ => return Err(LinkError::Unreachable),
     };
 
-    let (channel, members, rooms) = if let Some(room) = room.and_then(|room| room_on_server(room, &welcome_rooms))
-    {
-        write_msg(&mut send, &ClientMsg::Join { channel: room }).await?;
-        match read_msg(&mut recv, &mut buf).await? {
-            ServerMsg::Joined {
-                channel,
-                members,
-                rooms,
-            } => (channel, peers(members), rooms),
-            ServerMsg::Reject { reason } => return Err(LinkError::Rejected(reason)),
-            _ => return Err(LinkError::Unreachable),
-        }
-    } else {
-        (String::new(), Vec::new(), welcome_rooms)
-    };
+    let (channel, members, rooms) =
+        if let Some(room) = room.and_then(|room| room_on_server(room, &welcome_rooms)) {
+            write_msg(&mut send, &ClientMsg::Join { channel: room }).await?;
+            match read_msg(&mut recv, &mut buf).await? {
+                ServerMsg::Joined {
+                    channel,
+                    members,
+                    rooms,
+                } => (channel, peers(members), rooms),
+                ServerMsg::Reject { reason } => return Err(LinkError::Rejected(reason)),
+                _ => return Err(LinkError::Unreachable),
+            }
+        } else {
+            (String::new(), Vec::new(), welcome_rooms)
+        };
 
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
@@ -771,21 +775,21 @@ async fn finish_tcp(
         ServerMsg::Reject { reason } => return Err(LinkError::Rejected(reason)),
         _ => return Err(LinkError::Unreachable),
     };
-    let (channel, members, rooms) = if let Some(room) = room.and_then(|room| room_on_server(room, &welcome_rooms))
-    {
-        write_control(&mut write, &ClientMsg::Join { channel: room }).await?;
-        match read_control(&mut read, &mut acc).await? {
-            ServerMsg::Joined {
-                channel,
-                members,
-                rooms,
-            } => (channel, peers(members), rooms),
-            ServerMsg::Reject { reason } => return Err(LinkError::Rejected(reason)),
-            _ => return Err(LinkError::Unreachable),
-        }
-    } else {
-        (String::new(), Vec::new(), welcome_rooms)
-    };
+    let (channel, members, rooms) =
+        if let Some(room) = room.and_then(|room| room_on_server(room, &welcome_rooms)) {
+            write_control(&mut write, &ClientMsg::Join { channel: room }).await?;
+            match read_control(&mut read, &mut acc).await? {
+                ServerMsg::Joined {
+                    channel,
+                    members,
+                    rooms,
+                } => (channel, peers(members), rooms),
+                ServerMsg::Reject { reason } => return Err(LinkError::Rejected(reason)),
+                _ => return Err(LinkError::Unreachable),
+            }
+        } else {
+            (String::new(), Vec::new(), welcome_rooms)
+        };
 
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
@@ -858,7 +862,7 @@ async fn dial(
     let conn = tokio::time::timeout(Duration::from_secs(4), connecting)
         .await
         .map_err(|_| LinkError::Timeout)?
-        .map_err(classify)?;
+        .map_err(classify_quic)?;
     Ok((endpoint, conn))
 }
 
@@ -881,7 +885,7 @@ async fn dial_tcp(
     tokio::time::timeout(Duration::from_secs(4), connector.connect(name, stream))
         .await
         .map_err(|_| LinkError::Timeout)?
-        .map_err(classify)
+        .map_err(classify_tls)
 }
 
 async fn write_control<W>(write: &mut W, msg: &ClientMsg) -> Result<(), LinkError>
@@ -955,6 +959,7 @@ fn take_control(acc: &mut Vec<u8>) -> Result<Option<ServerMsg>, LinkError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_tcp_out<W>(
     mut write: W,
     mut voice_rx: crate::queue::NewestReceiver<Vec<u8>>,
@@ -1041,6 +1046,7 @@ fn cmd_msg(cmd: Cmd) -> Option<ClientMsg> {
 /// reconnects instead of sitting on a stale round trip.
 const TCP_QUIET: Duration = Duration::from_secs(8);
 
+#[allow(clippy::too_many_arguments)]
 async fn read_tcp_in<R>(
     mut read: R,
     mut acc: Vec<u8>,
@@ -1402,13 +1408,61 @@ async fn prove_media(
     Err(LinkError::Timeout)
 }
 
-fn classify(err: impl std::fmt::Display) -> LinkError {
-    let text = err.to_string().to_ascii_lowercase();
-    if text.contains("fingerprint") {
+fn classify_quic(err: quinn::ConnectionError) -> LinkError {
+    if quic_pin(&err) || error_chain_has_pin(&err) {
         LinkError::Pin
     } else {
         LinkError::Unreachable
     }
+}
+
+fn classify_tls(err: std::io::Error) -> LinkError {
+    // io::Error::source() skips the custom payload, so the rustls error is
+    // only reachable through get_ref().
+    if err
+        .get_ref()
+        .is_some_and(|inner| rustls_pin(inner) || error_chain_has_pin(inner))
+    {
+        LinkError::Pin
+    } else {
+        LinkError::Unreachable
+    }
+}
+
+fn quic_pin(err: &quinn::ConnectionError) -> bool {
+    match err {
+        quinn::ConnectionError::TransportError(transport) => {
+            // Quinn copies rustls::Error Display into TransportError.reason and
+            // drops the original typed error, so this is the closest match left.
+            transport
+                .reason
+                .contains(crate::identity::FINGERPRINT_MISMATCH)
+        }
+        _ => false,
+    }
+}
+
+fn error_chain_has_pin(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(item) = current {
+        if rustls_pin(item) {
+            return true;
+        }
+        if let Some(quic) = item.downcast_ref::<quinn::ConnectionError>() {
+            if quic_pin(quic) {
+                return true;
+            }
+        }
+        current = item.source();
+    }
+    false
+}
+
+fn rustls_pin(err: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        err.downcast_ref::<rustls::Error>(),
+        Some(rustls::Error::General(message)) if message == crate::identity::FINGERPRINT_MISMATCH
+    )
 }
 
 fn bind_for(addr: SocketAddr) -> &'static str {
@@ -1483,6 +1537,7 @@ async fn read_msg(recv: &mut quinn::RecvStream, buf: &mut Vec<u8>) -> Result<Ser
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     endpoint: quinn::Endpoint,
     conn: quinn::Connection,
@@ -1693,6 +1748,21 @@ mod tests {
     }
 
     #[test]
+    fn a_tls_fingerprint_mismatch_is_a_pin_failure() {
+        let tls = rustls::Error::General(crate::identity::FINGERPRINT_MISMATCH.into());
+        let wrapped = std::io::Error::new(std::io::ErrorKind::InvalidData, tls);
+        assert!(matches!(classify_tls(wrapped), LinkError::Pin));
+        assert!(matches!(
+            classify_tls(std::io::Error::other("connection reset")),
+            LinkError::Unreachable
+        ));
+        assert!(matches!(
+            classify_tls(std::io::Error::other("ryme fingerprint mismatch")),
+            LinkError::Unreachable
+        ));
+    }
+
+    #[test]
     fn a_full_inbox_keeps_the_newest_frame() {
         let inbox = Inbox::new(2);
         inbox.push(vec![1]);
@@ -1710,9 +1780,7 @@ mod tests {
     async fn connect_without_a_room_lists_rooms_and_stays_outside() {
         let (port, fingerprint, pass, _task) = up().await;
         let url = invite(port, fingerprint, pass);
-        let mut live = connect_room(&url, "Mara", 1, [0; 32], None)
-            .await
-            .unwrap();
+        let mut live = connect_room(&url, "Mara", 1, [0; 32], None).await.unwrap();
         assert!(live.channel.is_empty());
         assert!(live.members.is_empty());
         assert_eq!(live.rooms, vec!["Lobby".to_string()]);
@@ -1758,7 +1826,6 @@ mod tests {
             Err(err) => panic!("expected a refused pin, got {err:?}"),
             Ok(_) => panic!("wrong fingerprint connected"),
         }
-
         let url = invite(port, fingerprint, pass);
         let live = connect(&url, "Mara", 1, [0; 32]).await.unwrap();
         assert_eq!(live.channel, "Lobby");

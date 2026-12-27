@@ -219,7 +219,11 @@ async fn a_lossy_path_loses_packets_but_never_falls_behind() {
     assert!(!ear.tcp);
     let mut mouths = Vec::new();
     for n in 0..4 {
-        mouths.push(crate::connect(&direct, "Mouth", n + 1, [0; 32]).await.unwrap());
+        mouths.push(
+            crate::connect(&direct, "Mouth", n + 1, [0; 32])
+                .await
+                .unwrap(),
+        );
     }
     let clock = std::time::Instant::now();
     let voices: Vec<_> = mouths.iter().map(|live| live.voice.clone()).collect();

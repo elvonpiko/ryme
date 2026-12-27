@@ -27,16 +27,13 @@ async fn main() -> anyhow::Result<()> {
         println!("{sig}");
         return Ok(());
     }
-    match host_request(&args)? {
-        Some(line) => {
-            let reply = ask_host(&data, &line)?;
-            println!("{reply}");
-            if reply.starts_with("error ") {
-                std::process::exit(1);
-            }
-            return Ok(());
+    if let Some(line) = host_request(&args)? {
+        let reply = ask_host(&data, &line)?;
+        println!("{reply}");
+        if reply.starts_with("error ") {
+            std::process::exit(1);
         }
-        None => {}
+        return Ok(());
     }
     let bind = std::env::var("RYME_BIND").unwrap_or_else(|_| "0.0.0.0:1542".to_string());
     let addr: SocketAddr = bind.parse()?;
@@ -206,6 +203,46 @@ fn channels_from(dir: &Path) -> anyhow::Result<Vec<String>> {
     Ok(rooms)
 }
 
+/// `RYME_PUBLIC` is `host` or `host:port`. The host is what friends connect to.
+/// An address with colons, such as `2001:db8::1`, is a host and keeps the bind port.
+/// `[2001:db8::1]:41234` sets both.
+fn published(bind: SocketAddr) -> (String, u16) {
+    let Ok(raw) = std::env::var("RYME_PUBLIC") else {
+        return (public_host(bind), bind.port());
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return (public_host(bind), bind.port());
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        if let Some((host, port)) = rest.split_once("]:") {
+            if let Ok(port) = port.parse::<u16>() {
+                if port != 0 && !host.is_empty() {
+                    return (host.to_string(), port);
+                }
+            }
+        }
+    }
+    if let Some((host, port)) = raw.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') {
+            if let Ok(port) = port.parse::<u16>() {
+                if port != 0 {
+                    return (host.to_string(), port);
+                }
+            }
+        }
+    }
+    (raw.to_string(), bind.port())
+}
+
+fn public_host(addr: SocketAddr) -> String {
+    match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => "0.0.0.0".to_string(),
+        IpAddr::V6(ip) if ip.is_unspecified() => "::".to_string(),
+        ip => ip.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,45 +318,5 @@ mod tests {
                 None => std::env::remove_var(key),
             }
         }
-    }
-}
-
-/// `RYME_PUBLIC` is `host` or `host:port`. The host is what friends connect to.
-/// An address with colons, such as `2001:db8::1`, is a host and keeps the bind port.
-/// `[2001:db8::1]:41234` sets both.
-fn published(bind: SocketAddr) -> (String, u16) {
-    let Ok(raw) = std::env::var("RYME_PUBLIC") else {
-        return (public_host(bind), bind.port());
-    };
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return (public_host(bind), bind.port());
-    }
-    if let Some(rest) = raw.strip_prefix('[') {
-        if let Some((host, port)) = rest.split_once("]:") {
-            if let Ok(port) = port.parse::<u16>() {
-                if port != 0 && !host.is_empty() {
-                    return (host.to_string(), port);
-                }
-            }
-        }
-    }
-    if let Some((host, port)) = raw.rsplit_once(':') {
-        if !host.is_empty() && !host.contains(':') {
-            if let Ok(port) = port.parse::<u16>() {
-                if port != 0 {
-                    return (host.to_string(), port);
-                }
-            }
-        }
-    }
-    (raw.to_string(), bind.port())
-}
-
-fn public_host(addr: SocketAddr) -> String {
-    match addr.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => "0.0.0.0".to_string(),
-        IpAddr::V6(ip) if ip.is_unspecified() => "::".to_string(),
-        ip => ip.to_string(),
     }
 }

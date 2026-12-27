@@ -3,6 +3,8 @@
 //!
 //! Asset names match .github/workflows/release.yml.
 
+#![cfg_attr(feature = "no-self-update", allow(dead_code))]
+
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -38,7 +40,18 @@ pub enum Found {
     Failed(String),
 }
 
+fn drop_package(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
 /// Look up the latest release. Downloads and checks it when a newer one exists.
+#[cfg(feature = "no-self-update")]
+pub fn check() -> Found {
+    Found::Failed("This build does not update itself.".into())
+}
+
+/// Look up the latest release. Downloads and checks it when a newer one exists.
+#[cfg(not(feature = "no-self-update"))]
 pub fn check() -> Found {
     if let Some(version) = READY
         .lock()
@@ -71,6 +84,7 @@ pub fn check() -> Found {
     };
     let path = dir.join(name);
     if download(&url, &path).is_err() {
+        drop_package(&path);
         return Found::Failed("Could not download the update.".into());
     }
     let sums_url = format!(
@@ -79,9 +93,11 @@ pub fn check() -> Found {
     );
     let sums_path = dir.join("SHA256SUMS");
     if download(&sums_url, &sums_path).is_err() {
+        drop_package(&path);
         return Found::Failed("Could not check the update.".into());
     }
     let Ok(sums) = fs::read_to_string(&sums_path) else {
+        drop_package(&path);
         return Found::Failed("Could not check the update.".into());
     };
     let sig_url = format!(
@@ -90,43 +106,45 @@ pub fn check() -> Found {
     );
     let sig_path = dir.join("SHA256SUMS.sig");
     if download(&sig_url, &sig_path).is_err() {
-        let _ = fs::remove_file(&path);
+        drop_package(&path);
         return Found::Failed("The update was not signed.".into());
     }
     let Ok(sig_text) = fs::read_to_string(&sig_path) else {
-        let _ = fs::remove_file(&path);
+        drop_package(&path);
         return Found::Failed("The update was not signed.".into());
     };
     let Some(signature) = decode_hex(sig_text.trim()) else {
-        let _ = fs::remove_file(&path);
+        drop_package(&path);
         return Found::Failed("The update was not signed.".into());
     };
     if !ryme_server::verify_sums(sums.as_bytes(), &signature) {
-        let _ = fs::remove_file(&path);
+        drop_package(&path);
         return Found::Failed("The update was not signed.".into());
     }
     let Some(signed) = signed_release(&sums) else {
-        let _ = fs::remove_file(&path);
+        drop_package(&path);
         return Found::Failed("The update was not signed.".into());
     };
     let tag = release.tag.trim().trim_start_matches('v');
     if signed != tag || !is_newer(signed, CURRENT) {
-        let _ = fs::remove_file(&path);
+        drop_package(&path);
         return Found::Failed("The update was not signed.".into());
     }
     let Some(want) = sum_for(&sums, name) else {
-        let _ = fs::remove_file(&path);
+        drop_package(&path);
         return Found::Failed("Could not check the update.".into());
     };
     let Ok(got) = sha256_file(&path) else {
+        drop_package(&path);
         return Found::Failed("Could not check the update.".into());
     };
     if !want.eq_ignore_ascii_case(&got) {
-        let _ = fs::remove_file(&path);
+        drop_package(&path);
         return Found::Failed("The update did not match.".into());
     }
     let version = signed.to_string();
     let Ok(mut guard) = READY.lock() else {
+        drop_package(&path);
         return Found::Failed("Could not save the update.".into());
     };
     *guard = Some(Ready {
@@ -137,6 +155,12 @@ pub fn check() -> Found {
     Found::Ready(version)
 }
 
+#[cfg(feature = "no-self-update")]
+pub fn launch(rt: tokio::runtime::Handle, on_error: impl FnOnce(String) + Send + 'static) {
+    let _ = (rt, on_error);
+}
+
+#[cfg(not(feature = "no-self-update"))]
 pub fn launch(rt: tokio::runtime::Handle, on_error: impl FnOnce(String) + Send + 'static) {
     let ready = READY.lock().expect("update").take();
     let Some(ready) = ready else {
@@ -416,7 +440,7 @@ fn asset() -> Option<(&'static str, Kind)> {
         if arch_linux() {
             return Some(("ryme-x86_64.pkg.tar.zst", Kind::Pacman));
         }
-        return Some(("ryme-amd64.deb", Kind::Deb));
+        Some(("ryme-amd64.deb", Kind::Deb))
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     return Some(("Ryme-mac-arm64.dmg", Kind::Disk));
@@ -593,8 +617,8 @@ impl Ready {
 #[cfg(test)]
 mod tests {
     use super::{
-        allowed, app_bundle, arch_like_release, decode_hex, is_newer, save_limited, signed_release,
-        strict_tag, sum_for,
+        allowed, app_bundle, arch_like_release, decode_hex, drop_package, is_newer, save_limited,
+        signed_release, strict_tag, sum_for,
     };
     use std::io::Cursor;
     use std::path::Path;
@@ -665,7 +689,9 @@ mod tests {
 
     #[test]
     fn a_download_larger_than_the_cap_is_not_kept() {
-        let dir = std::env::temp_dir().join(format!("ryme-update-{}", std::process::id()));
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("ryme-update-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let dest = dir.join("blob");
         let mut big = Cursor::new(vec![1u8; 32]);
@@ -677,5 +703,28 @@ mod tests {
         save_limited(&mut small, &dest, 8).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"ryme");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_check_deletes_the_downloaded_package() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("ryme-drop-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ryme-amd64.deb");
+        std::fs::write(&path, b"pkg").unwrap();
+        drop_package(&path);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "no-self-update")]
+    #[test]
+    fn a_packager_build_does_not_self_update() {
+        match super::check() {
+            super::Found::Failed(message) => assert!(message.contains("does not update")),
+            super::Found::Current => panic!("packager build reported current"),
+            super::Found::Ready(_) => panic!("packager build offered an update"),
+        }
     }
 }

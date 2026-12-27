@@ -500,6 +500,7 @@ export component MainWindow inherits Window {
     in-out property <bool> confirming: false;
     in-out property <bool> confirm-danger: true;
     in-out property <string> update-label: "";
+    in-out property <bool> can-update: true;
     in-out property <bool> update-busy: false;
     in-out property <string> update-note: "";
     in-out property <bool> update-note-danger: false;
@@ -1422,7 +1423,7 @@ export component MainWindow inherits Window {
                     padding-top: 2px;
                     padding-bottom: 14px;
                     spacing: 8px;
-                    if root.update-note != "" : Text {
+                    if root.can-update && root.update-note != "" : Text {
                         text: root.update-note;
                         wrap: word-wrap;
                         color: root.update-note-danger ? Theme.danger : (root.update-label != "" ? Theme.signal : Theme.muted);
@@ -1432,7 +1433,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         alignment: start;
                         spacing: 8px;
-                        Pill {
+                        if root.can-update : Pill {
                             label: "Check for update";
                             wide: true;
                             hue: Theme.signal;

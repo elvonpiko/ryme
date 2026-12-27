@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 
 use crate::ServerError;
 
+/// The custom verifier reports a pin failure with this exact rustls message.
+pub(crate) const FINGERPRINT_MISMATCH: &str = "ryme fingerprint mismatch";
+
 pub struct Identity {
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
@@ -251,7 +254,7 @@ impl ServerCertVerifier for FingerprintVerifier {
         if fingerprint_of(end_entity.as_ref()) == self.fingerprint {
             Ok(ServerCertVerified::assertion())
         } else {
-            Err(Error::General("ryme fingerprint mismatch".into()))
+            Err(Error::General(FINGERPRINT_MISMATCH.into()))
         }
     }
 

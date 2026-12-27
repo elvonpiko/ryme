@@ -70,7 +70,9 @@ fn xft_dpi_set() -> bool {
     let text = String::from_utf8_lossy(&reply.value);
     text.lines().any(|line| {
         let line = line.trim();
-        line.starts_with("Xft.dpi:") || line.starts_with("Xft.dpi\t") || line.starts_with("Xft.dpi ")
+        line.starts_with("Xft.dpi:")
+            || line.starts_with("Xft.dpi\t")
+            || line.starts_with("Xft.dpi ")
     })
 }
 
@@ -145,8 +147,19 @@ fn x11_window_id(window: &slint::Window) -> Option<u32> {
     }
 }
 
+fn i3_sock_ready(sock: Option<&std::ffi::OsStr>) -> bool {
+    sock.is_some_and(|value| !value.is_empty())
+}
+
+fn on_i3() -> bool {
+    i3_sock_ready(std::env::var_os("I3SOCK").as_deref())
+}
+
 fn float_card_on_i3(xid: u32, width: u32, height: u32) {
     use std::sync::atomic::{AtomicBool, Ordering};
+    if !on_i3() {
+        return;
+    }
     static MOVED: AtomicBool = AtomicBool::new(false);
     // The first time the card floats, put it in the middle of the output.
     // Later ticks only keep the size, so a drag is not pulled back.
@@ -245,7 +258,7 @@ fn scan_polygon(poly: &[(f32, f32)], width: i32, height: i32) -> Vec<Rectangle> 
             xs.push(p.0 + t * (q.0 - p.0));
         }
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        for pair in xs.chunks_exact(2) {
+        for pair in xs.as_chunks::<2>().0 {
             let mut x0 = pair[0].floor() as i32;
             let mut x1 = pair[1].ceil() as i32;
             if x0 < 0 {
@@ -284,5 +297,14 @@ mod tests {
         assert!(!should_pin_scale(false, false, false, true, true));
         assert!(!should_pin_scale(false, false, true, true, false));
         assert!(!should_pin_scale(false, false, false, false, false));
+    }
+
+    #[test]
+    fn i3_commands_need_i3sock() {
+        assert!(!super::i3_sock_ready(None));
+        assert!(!super::i3_sock_ready(Some(std::ffi::OsStr::new(""))));
+        assert!(super::i3_sock_ready(Some(std::ffi::OsStr::new(
+            "/tmp/i3.sock"
+        ))));
     }
 }

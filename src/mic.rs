@@ -1,8 +1,9 @@
 //! Microphone samples in, voice packets out.
 //!
-//! One 10 ms frame at a time: remove rumble, find out whether it is speech,
-//! remove the room if asked, bring the level to where a listener expects it,
-//! and send it in 20 ms Opus packets while somebody is talking.
+//! One 10 ms frame at a time: sanitize, cancel acoustic echo, remove rumble,
+//! run RNNoise for continuous suppression and speech detection, bring the
+//! level to where a listener expects it, and send it in 10 ms or 20 ms Opus
+//! packets while somebody is talking.
 
 use std::collections::VecDeque;
 
@@ -10,7 +11,9 @@ use magnum_opus::{Application, Bitrate, Channels, Encoder};
 use nnnoiseless::DenoiseState;
 use ryme_proto::{encode_voice, VoicePacket, VOICE_EARLY, VOICE_LAST};
 
-use crate::dsp::{peak, rms, HighPass, Limiter, FRAME, RATE};
+use crate::dsp::{
+    default_aec, peak, rms, sanitize_frame, EchoCanceller, HighPass, Limiter, FRAME, RATE,
+};
 use crate::playout::PACKET;
 
 const BITRATE: i32 = 64_000;
@@ -27,6 +30,33 @@ const FIRST_GAIN: f32 = 2.0;
 
 type Pcm = [f32; FRAME];
 
+/// Noise suppression strength.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DenoiseMode {
+    Off,
+    #[default]
+    Balanced,
+    Strong,
+}
+
+/// Outgoing Opus packet duration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FrameSize {
+    #[default]
+    Ms20,
+    Ms10,
+}
+
+impl FrameSize {
+    #[cfg(test)]
+    pub const fn samples(self) -> usize {
+        match self {
+            Self::Ms20 => FRAME * 2,
+            Self::Ms10 => FRAME,
+        }
+    }
+}
+
 /// What the person chose, read again for every frame.
 #[derive(Clone, Copy)]
 pub struct How {
@@ -34,13 +64,16 @@ pub struct How {
     pub open: bool,
     /// The talk key is down. Everything is sent, as asked.
     pub held: bool,
-    /// Soften noise.
+    /// Soften noise. When false, noise suppression is forced off.
     pub clean: bool,
+    /// Noise suppression aggressiveness when `clean` is true.
+    pub denoise_mode: DenoiseMode,
     /// How much of the microphone to keep. Below one while speakers are loud.
     pub keep: f32,
 }
 
 pub struct Mic {
+    aec: Option<Box<dyn EchoCanceller>>,
     high: HighPass,
     denoise: Box<DenoiseState<'static>>,
     level: Level,
@@ -50,7 +83,8 @@ pub struct Mic {
     room: Room,
     recent: VecDeque<Pcm>,
     encoder: Encoder,
-    /// First half of a packet.
+    frame_size: FrameSize,
+    /// First half of a 20 ms packet.
     half: Option<Pcm>,
     talking: bool,
     seq: u32,
@@ -68,6 +102,7 @@ impl Mic {
         encoder.set_inband_fec(true).ok()?;
         encoder.set_packet_loss_perc(8).ok()?;
         Some(Self {
+            aec: Some(default_aec()),
             high: HighPass::new(70.0),
             denoise: DenoiseState::new(),
             level: Level::new(),
@@ -77,6 +112,7 @@ impl Mic {
             room: Room::new(),
             recent: VecDeque::with_capacity(BEFORE),
             encoder,
+            frame_size: FrameSize::Ms20,
             half: None,
             talking: false,
             seq: 0,
@@ -86,6 +122,46 @@ impl Mic {
 
     pub fn talking(&self) -> bool {
         self.talking
+    }
+
+    pub fn set_aec(&mut self, aec: Option<Box<dyn EchoCanceller>>) {
+        self.aec = aec;
+    }
+
+    #[cfg(test)]
+    pub fn aec_enabled(&self) -> bool {
+        self.aec.is_some()
+    }
+
+    pub fn feed_render(&mut self, render: &Pcm) {
+        if let Some(aec) = self.aec.as_mut() {
+            let mut clean = *render;
+            sanitize_frame(&mut clean);
+            aec.feed_render(&clean);
+        }
+    }
+
+    pub fn reset_aec(&mut self) {
+        if let Some(aec) = self.aec.as_mut() {
+            aec.reset();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn aec_double_talk(&self) -> bool {
+        self.aec.as_ref().is_some_and(|aec| aec.double_talk())
+    }
+
+    pub fn set_frame_size(&mut self, size: FrameSize) {
+        if self.frame_size != size {
+            self.frame_size = size;
+            self.half = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn frame_size(&self) -> FrameSize {
+        self.frame_size
     }
 
     /// Captured sound was thrown away. The clock still has to pass over it.
@@ -98,10 +174,11 @@ impl Mic {
     pub fn frame(&mut self, input: &Pcm, how: How, mut send: impl FnMut(Vec<u8>)) -> f32 {
         let mut pcm = *input;
         // One sample that is not a number would stay in the filter for good.
-        for sample in &mut pcm {
-            if !sample.is_finite() {
-                *sample = 0.0;
-            }
+        sanitize_frame(&mut pcm);
+        // Cancel echo before HighPass so the capture matches the un-filtered render path.
+        if let Some(aec) = self.aec.as_mut() {
+            aec.process_capture(&mut pcm);
+            sanitize_frame(&mut pcm);
         }
         self.high.run(&mut pcm);
         // The detector is the same network that removes the room, so it runs
@@ -110,21 +187,15 @@ impl Mic {
         let mut clean = [0.0; FRAME];
         let speech = self.denoise.process_frame(&mut clean, &loud);
         let cleaned = clean.map(|sample| sample / 32_768.0);
-        // Denoise runs for the speech detector either way. The cleaned sound
-        // is used only while the room itself is noisy, and the switch is faded
-        // so a change is not a click.
-        let mut wet = self.room.hear(&pcm, speech, how.clean);
+        let mode = if !how.clean {
+            DenoiseMode::Off
+        } else {
+            how.denoise_mode
+        };
+        // Apply RNNoise continuously in Balanced/Strong modes so keyboard and
+        // mouse transients during speech are suppressed instead of bypassed.
+        let wet = self.room.hear(&pcm, speech, mode);
         let tone = self.room.tone();
-        // A word starting is often still quiet to the detector. Leave it dry
-        // as soon as the level is a voice, or the pause fade rewrites the start.
-        let level_now = rms(&pcm);
-        if !tone
-            && !self.room.steady()
-            && (speech > 0.35 || level_now > (self.room.floor * 2.2).max(0.006))
-        {
-            wet = 0.0;
-            self.room.wet = 0.0;
-        }
         let wet_from = self.room.mixed;
         self.room.mixed = wet;
         if wet_from > 0.0 || wet > 0.0 {
@@ -135,7 +206,11 @@ impl Mic {
         }
         // After a sentence the remover still takes a fan for a voice. A fan
         // that has sat still is turned down instead.
-        let hush = if how.clean && tone { 0.0 } else { 1.0 };
+        let hush = if mode != DenoiseMode::Off && tone {
+            0.0
+        } else {
+            1.0
+        };
         let was = self.room.open();
         self.room.set_open(hush);
         ramp(&mut pcm, was, hush);
@@ -176,10 +251,17 @@ impl Mic {
         self.talking = true;
         self.half = None;
         let _ = self.encoder.reset_state();
-        let frames: Vec<Pcm> = self.recent.drain(..).collect();
+        let mut frames = [[0.0f32; FRAME]; BEFORE];
+        let mut count = 0;
+        while let Some(pcm) = self.recent.pop_front() {
+            if count < BEFORE {
+                frames[count] = pcm;
+                count += 1;
+            }
+        }
         let now = self.clock;
-        for (index, pcm) in frames.iter().enumerate() {
-            let ago = frames.len() - 1 - index;
+        for (index, pcm) in frames[..count].iter().enumerate() {
+            let ago = count - 1 - index;
             self.clock = now.wrapping_sub((ago * FRAME) as u32);
             self.add(*pcm, if ago > 0 { VOICE_EARLY } else { 0 }, send);
         }
@@ -187,12 +269,18 @@ impl Mic {
     }
 
     fn add(&mut self, pcm: Pcm, flags: u8, send: &mut impl FnMut(Vec<u8>)) {
-        match self.half.take() {
-            None => self.half = Some(pcm),
-            Some(first) => {
-                let start = self.clock.wrapping_sub(FRAME as u32);
-                self.packet(&first, &pcm, start, flags, send);
-            }
+        match self.frame_size {
+            FrameSize::Ms10 => self.packet_samples(&pcm, self.clock, flags, send),
+            FrameSize::Ms20 => match self.half.take() {
+                None => self.half = Some(pcm),
+                Some(first) => {
+                    let start = self.clock.wrapping_sub(FRAME as u32);
+                    let mut buf = [0.0; PACKET];
+                    buf[..FRAME].copy_from_slice(&first);
+                    buf[FRAME..].copy_from_slice(&pcm);
+                    self.packet_samples(&buf, start, flags, send);
+                }
+            },
         }
     }
 
@@ -203,40 +291,52 @@ impl Mic {
             pcm.fill(0.0);
         }
         let silent = [0.0; FRAME];
-        match self.half.take() {
-            Some(mut first) => {
-                if !open {
-                    ramp(&mut first, 1.0, 0.0);
-                }
-                let start = self.clock.wrapping_sub(FRAME as u32);
-                self.packet(&first, &pcm, start, VOICE_LAST, send);
-            }
-            None => {
-                // The last packet ended on the boundary. Fade out from where it
-                // stopped, so the end is not a click.
+        match self.frame_size {
+            FrameSize::Ms10 => {
+                self.half = None;
                 let mut tail = silent;
                 let from = pcm[FRAME - 1];
                 for (n, sample) in tail[..FRAME / 2].iter_mut().enumerate() {
                     *sample = from * (1.0 - n as f32 / (FRAME / 2) as f32);
                 }
-                self.packet(&tail, &silent, self.clock, VOICE_LAST, send);
+                self.packet_samples(&tail, self.clock, VOICE_LAST, send);
             }
+            FrameSize::Ms20 => match self.half.take() {
+                Some(mut first) => {
+                    if !open {
+                        ramp(&mut first, 1.0, 0.0);
+                    }
+                    let start = self.clock.wrapping_sub(FRAME as u32);
+                    let mut buf = [0.0; PACKET];
+                    buf[..FRAME].copy_from_slice(&first);
+                    buf[FRAME..].copy_from_slice(&pcm);
+                    self.packet_samples(&buf, start, VOICE_LAST, send);
+                }
+                None => {
+                    // The last packet ended on the boundary. Fade out from where it
+                    // stopped, so the end is not a click.
+                    let mut tail = silent;
+                    let from = pcm[FRAME - 1];
+                    for (n, sample) in tail[..FRAME / 2].iter_mut().enumerate() {
+                        *sample = from * (1.0 - n as f32 / (FRAME / 2) as f32);
+                    }
+                    let mut buf = [0.0; PACKET];
+                    buf[..FRAME].copy_from_slice(&tail);
+                    self.packet_samples(&buf, self.clock, VOICE_LAST, send);
+                }
+            },
         }
     }
 
-    fn packet(
+    fn packet_samples(
         &mut self,
-        first: &Pcm,
-        second: &Pcm,
+        pcm: &[f32],
         timestamp: u32,
         flags: u8,
         send: &mut impl FnMut(Vec<u8>),
     ) {
-        let mut pcm = [0.0; PACKET];
-        pcm[..FRAME].copy_from_slice(first);
-        pcm[FRAME..].copy_from_slice(second);
         let mut opus = [0u8; 1000];
-        let Ok(size) = self.encoder.encode_float(&pcm, &mut opus) else {
+        let Ok(size) = self.encoder.encode_float(pcm, &mut opus) else {
             // The packet is gone. The next one must not reuse this number.
             self.seq = self.seq.wrapping_add(1);
             return;
@@ -255,7 +355,7 @@ impl Mic {
     }
 }
 
-/// How much of the cleaned sound to use. A quiet room stays dry.
+/// Smoothly controls RNNoise wet/dry mix across Off, Balanced, and Strong modes.
 struct Room {
     floor: f32,
     wet: f32,
@@ -266,8 +366,6 @@ struct Room {
     hist: [f32; 20],
     filled: usize,
     at: usize,
-    /// This room has already been heard as noise.
-    noisy: bool,
     /// 1 while a voice may pass. 0 while a fan is turned down.
     open: f32,
     /// Mix used on the previous frame, so a change can be faded.
@@ -284,7 +382,6 @@ impl Room {
             hist: [0.0; 20],
             filled: 0,
             at: 0,
-            noisy: false,
             open: 1.0,
             mixed: 0.0,
         }
@@ -304,7 +401,7 @@ impl Room {
         }
         let mean = self.hist.iter().sum::<f32>() / self.hist.len() as f32;
         // A quiet talker still moves. A fan does not, and it stays below a voice.
-        if mean < 0.0015 || mean > 0.02 {
+        if !(0.0015..=0.02).contains(&mean) {
             return false;
         }
         let var = self
@@ -322,7 +419,7 @@ impl Room {
             return false;
         }
         let mean = self.hist.iter().sum::<f32>() / self.hist.len() as f32;
-        if mean < 0.003 || mean > 0.025 {
+        if !(0.003..=0.025).contains(&mean) {
             return false;
         }
         let var = self
@@ -334,7 +431,7 @@ impl Room {
         var.sqrt() / mean < 0.15
     }
 
-    fn hear(&mut self, pcm: &Pcm, speech: f32, clean: bool) -> f32 {
+    fn hear(&mut self, pcm: &Pcm, speech: f32, mode: DenoiseMode) -> f32 {
         let level = rms(pcm);
         // The floor follows a pause that lasts. A consonant or a word starting
         // is too short, and a jump in level is not the room.
@@ -354,34 +451,32 @@ impl Room {
             self.floor += (level - self.floor) * 0.12;
         }
         self.floor = self.floor.clamp(0.000_01, 0.05);
-        // A clean recording still has a little air in the pauses. That air
-        // moves. A fan or a hiss does not, and only that is a noisy room.
-        if self.tone() || self.steady() {
-            self.noisy = true;
-        } else if self.floor < 0.002 && !self.steady() {
-            self.noisy = false;
-        }
-        // Once the room is known to be noisy, clean a pause. A quiet syllable
-        // is still speech: the remover rewrites it, and the word after a pause
-        // then scores worse than the dry voice.
         let near_floor = level < (self.floor * 2.2).max(0.006);
-        let want = if !clean {
-            0.0
-        } else if self.tone() || self.steady() || (self.noisy && near_floor && speech < 0.35) {
-            1.0
-        } else {
-            0.0
+        let want = match mode {
+            DenoiseMode::Off => 0.0,
+            DenoiseMode::Strong => 1.0,
+            DenoiseMode::Balanced => {
+                // Keep 78% denoised mix during speech so keyboard/mouse clicks
+                // are suppressed continuously without robotic voice artifacts.
+                if self.tone() || self.steady() || (near_floor && speech < 0.35) {
+                    1.0
+                } else {
+                    0.78
+                }
+            }
         };
-        // About 40 ms into a pause. A voice coming back is left dry sooner,
-        // or the fade keeps rewriting the start of the next word.
-        let step = if want < self.wet && speech > 0.5 {
-            0.55
+        let step = if mode == DenoiseMode::Off {
+            0.5
+        } else if want < self.wet && speech > 0.5 {
+            0.45
         } else {
-            0.25
+            0.35
         };
         self.wet += (want - self.wet) * step;
         if self.wet < 0.01 && want == 0.0 {
             self.wet = 0.0;
+        } else if self.wet > 0.99 && want == 1.0 {
+            self.wet = 1.0;
         }
         self.wet
     }
@@ -467,5 +562,372 @@ impl Level {
 fn ramp(pcm: &mut Pcm, from: f32, to: f32) {
     for (n, sample) in pcm.iter_mut().enumerate() {
         *sample *= from + (to - from) * (n as f32 / FRAME as f32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magnum_opus::Decoder;
+    use ryme_proto::decode_voice;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn base_how() -> How {
+        How {
+            open: true,
+            held: true,
+            clean: true,
+            denoise_mode: DenoiseMode::Balanced,
+            keep: 1.0,
+        }
+    }
+
+    fn decode_all(packets: &[Vec<u8>]) -> (Vec<f32>, Vec<usize>) {
+        let mut decoder = Decoder::new(RATE, Channels::Mono).unwrap();
+        let mut out = Vec::new();
+        let mut sizes = Vec::new();
+        let mut buf = [0.0f32; PACKET];
+        for raw in packets {
+            let pkt = decode_voice(raw).unwrap();
+            let n = decoder.decode_float(&pkt.payload, &mut buf, false).unwrap();
+            sizes.push(n);
+            out.extend_from_slice(&buf[..n]);
+        }
+        (out, sizes)
+    }
+
+    struct MockAec {
+        feeds: Arc<AtomicUsize>,
+        caps: Arc<AtomicUsize>,
+        resets: Arc<AtomicUsize>,
+        dt: Arc<AtomicBool>,
+        saw_finite_render: Arc<AtomicBool>,
+        gain: f32,
+    }
+
+    impl EchoCanceller for MockAec {
+        fn feed_render(&mut self, render: &[f32; FRAME]) {
+            self.feeds.fetch_add(1, Ordering::Relaxed);
+            if render.iter().all(|s| s.is_finite()) {
+                self.saw_finite_render.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn process_capture(&mut self, capture: &mut [f32; FRAME]) {
+            self.caps.fetch_add(1, Ordering::Relaxed);
+            for s in capture.iter_mut() {
+                *s *= self.gain;
+            }
+        }
+
+        fn reset(&mut self) {
+            self.resets.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn double_talk(&self) -> bool {
+            self.dt.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn room_denoise_modes_never_bypass_during_speech() {
+        let loud_voice = [0.15f32; FRAME];
+
+        let mut off = Room::new();
+        for _ in 0..30 {
+            assert_eq!(off.hear(&loud_voice, 0.95, DenoiseMode::Off), 0.0);
+        }
+
+        let mut balanced = Room::new();
+        let mut bal_wet = 0.0;
+        for _ in 0..30 {
+            bal_wet = balanced.hear(&loud_voice, 0.95, DenoiseMode::Balanced);
+        }
+        assert!(
+            (0.77..=0.80).contains(&bal_wet),
+            "balanced speech wet was {bal_wet}"
+        );
+        // Pause ramps Balanced up to full suppression.
+        let silent = [0.0005f32; FRAME];
+        for _ in 0..30 {
+            bal_wet = balanced.hear(&silent, 0.05, DenoiseMode::Balanced);
+        }
+        assert_eq!(bal_wet, 1.0);
+
+        let mut strong = Room::new();
+        let mut str_wet = 0.0;
+        for _ in 0..30 {
+            str_wet = strong.hear(&loud_voice, 0.95, DenoiseMode::Strong);
+        }
+        assert_eq!(str_wet, 1.0);
+    }
+
+    #[test]
+    fn balanced_and_strong_suppress_transients_during_speech() {
+        let mut seed = 12345u64;
+        let mut click_frames = vec![[0.0f32; FRAME]; 80];
+        for (idx, frame) in click_frames.iter_mut().enumerate() {
+            for (n, s) in frame.iter_mut().enumerate() {
+                let t = (idx * FRAME + n) as f32 / RATE as f32;
+                // Modulated voiced tone so RNNoise treats it as active speech.
+                let env = 0.5 + 0.5 * (t * 6.0 * std::f32::consts::TAU).sin();
+                *s = 0.10
+                    * env
+                    * ((t * 160.0 * std::f32::consts::TAU).sin()
+                        + 0.5 * (t * 320.0 * std::f32::consts::TAU).sin());
+                // Periodic sharp broadband click (keyboard transient).
+                if idx >= 40 && n == 20 {
+                    *s += 0.6;
+                } else if idx >= 40 && (21..32).contains(&n) {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let w = ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0;
+                    *s += w * 0.45;
+                }
+            }
+        }
+
+        let run_mode = |clean: bool, mode: DenoiseMode| {
+            let mut mic = Mic::new().unwrap();
+            mic.set_aec(None);
+            let mut pkts = Vec::new();
+            let how = How {
+                clean,
+                denoise_mode: mode,
+                ..base_how()
+            };
+            for frame in &click_frames {
+                mic.frame(frame, how, |p| pkts.push(p));
+            }
+            let (pcm, _) = decode_all(&pkts);
+            // Measure high-frequency transient energy via first difference so the
+            // metric is invariant to RNNoise and Opus coding delay.
+            let start = (42 * FRAME).min(pcm.len());
+            let end = (75 * FRAME).min(pcm.len());
+            let slice = &pcm[start..end];
+            let sum_sq: f64 = slice
+                .windows(2)
+                .map(|w| {
+                    let d = f64::from(w[1] - w[0]);
+                    d * d
+                })
+                .sum();
+            (sum_sq / slice.len().max(1) as f64).sqrt() as f32
+        };
+
+        let off = run_mode(false, DenoiseMode::Strong);
+        let balanced = run_mode(true, DenoiseMode::Balanced);
+        let strong = run_mode(true, DenoiseMode::Strong);
+        assert!(
+            balanced < off,
+            "balanced {balanced} did not reduce vs off {off}"
+        );
+        assert!(
+            strong <= balanced * 1.05,
+            "strong {strong} should suppress at least as much as balanced {balanced}"
+        );
+    }
+
+    #[test]
+    fn clean_false_overrides_denoise_mode() {
+        let mut mic_off = Mic::new().unwrap();
+        let mut mic_override = Mic::new().unwrap();
+        mic_off.set_aec(None);
+        mic_override.set_aec(None);
+        let frame: Pcm = std::array::from_fn(|n| {
+            0.08 * (n as f32 * 220.0 * std::f32::consts::TAU / RATE as f32).sin()
+        });
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for _ in 0..20 {
+            mic_off.frame(
+                &frame,
+                How {
+                    clean: false,
+                    denoise_mode: DenoiseMode::Off,
+                    ..base_how()
+                },
+                |p| a.push(p),
+            );
+            mic_override.frame(
+                &frame,
+                How {
+                    clean: false,
+                    denoise_mode: DenoiseMode::Strong,
+                    ..base_how()
+                },
+                |p| b.push(p),
+            );
+        }
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn frame_size_ms10_emits_10ms_packets_and_timestamps() {
+        assert_eq!(FrameSize::Ms10.samples(), 480);
+        assert_eq!(FrameSize::Ms20.samples(), 960);
+
+        let mut mic = Mic::new().unwrap();
+        assert_eq!(mic.frame_size(), FrameSize::Ms20);
+        mic.set_frame_size(FrameSize::Ms10);
+        assert_eq!(mic.frame_size(), FrameSize::Ms10);
+
+        let mut packets = Vec::new();
+        let tone: Pcm = std::array::from_fn(|n| {
+            0.12 * (n as f32 * 300.0 * std::f32::consts::TAU / RATE as f32).sin()
+        });
+        for _ in 0..10 {
+            mic.frame(&tone, base_how(), |p| packets.push(p));
+        }
+        mic.frame(
+            &tone,
+            How {
+                held: false,
+                open: false,
+                ..base_how()
+            },
+            |p| packets.push(p),
+        );
+
+        let voices: Vec<_> = packets.iter().map(|p| decode_voice(p).unwrap()).collect();
+        assert!(voices.len() >= 10, "got {} packets", voices.len());
+        for pair in voices.windows(2) {
+            assert_eq!(pair[1].seq, pair[0].seq + 1);
+            assert_eq!(pair[1].timestamp - pair[0].timestamp, FRAME as u32);
+        }
+        assert_ne!(voices.last().unwrap().flags & VOICE_LAST, 0);
+
+        let (_, sizes) = decode_all(&packets);
+        assert!(
+            sizes.iter().all(|&n| n == FRAME),
+            "unexpected sizes: {sizes:?}"
+        );
+    }
+
+    #[test]
+    fn frame_size_switch_clears_half_packet() {
+        let mut mic = Mic::new().unwrap();
+        let frame = [0.05f32; FRAME];
+        let mut packets = Vec::new();
+        // Enter talking and stash the first half of a 20 ms packet (no packet emitted yet).
+        mic.frame(&frame, base_how(), |p| packets.push(p));
+        assert!(packets.is_empty());
+        assert!(mic.half.is_some());
+        mic.set_frame_size(FrameSize::Ms10);
+        assert!(mic.half.is_none());
+        for _ in 0..4 {
+            mic.frame(&frame, base_how(), |p| packets.push(p));
+        }
+        assert_eq!(packets.len(), 4);
+        let (_, sizes) = decode_all(&packets);
+        assert!(
+            sizes.iter().all(|&n| n == FRAME),
+            "unexpected sizes: {sizes:?}"
+        );
+    }
+
+    #[test]
+    fn aec_hook_wiring_and_double_talk_forwarding() {
+        let feeds = Arc::new(AtomicUsize::new(0));
+        let caps = Arc::new(AtomicUsize::new(0));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let dt = Arc::new(AtomicBool::new(false));
+        let saw_finite = Arc::new(AtomicBool::new(false));
+
+        let mut mic = Mic::new().unwrap();
+        assert!(mic.aec_enabled());
+        mic.set_aec(Some(Box::new(MockAec {
+            feeds: Arc::clone(&feeds),
+            caps: Arc::clone(&caps),
+            resets: Arc::clone(&resets),
+            dt: Arc::clone(&dt),
+            saw_finite_render: Arc::clone(&saw_finite),
+            gain: 0.5,
+        })));
+        assert!(mic.aec_enabled());
+        assert!(!mic.aec_double_talk());
+
+        let mut bad_render = [0.1f32; FRAME];
+        bad_render[3] = f32::NAN;
+        mic.feed_render(&bad_render);
+        assert!(saw_finite.load(Ordering::Relaxed));
+
+        dt.store(true, Ordering::Relaxed);
+        assert!(mic.aec_double_talk());
+
+        let frame = [0.2f32; FRAME];
+        mic.frame(&frame, base_how(), |_| {});
+        mic.reset_aec();
+        assert_eq!(feeds.load(Ordering::Relaxed), 1);
+        assert_eq!(caps.load(Ordering::Relaxed), 1);
+        assert_eq!(resets.load(Ordering::Relaxed), 1);
+
+        mic.set_aec(None);
+        assert!(!mic.aec_enabled());
+        assert!(!mic.aec_double_talk());
+    }
+
+    #[test]
+    fn mic_sanitizes_nan_inf_and_denormals() {
+        let mut mic = Mic::new().unwrap();
+        let mut bad = [0.0f32; FRAME];
+        bad[0] = f32::NAN;
+        bad[1] = f32::INFINITY;
+        bad[2] = f32::NEG_INFINITY;
+        bad[3] = 1e-40;
+        let shown = mic.frame(&bad, base_how(), |_| {});
+        assert!(shown.is_finite());
+    }
+
+    #[test]
+    fn mic_mute_flushes_recent_and_sends_nothing() {
+        let mut mic = Mic::new().unwrap();
+        let loud = [0.1f32; FRAME];
+        let mut packets = Vec::new();
+        for _ in 0..10 {
+            mic.frame(
+                &loud,
+                How {
+                    open: false,
+                    ..base_how()
+                },
+                |p| packets.push(p),
+            );
+        }
+        assert!(packets.is_empty());
+        assert!(!mic.talking());
+        // Opening now must not emit pre-mute buffered frames.
+        mic.frame(&loud, base_how(), |p| packets.push(p));
+        mic.frame(&loud, base_how(), |p| packets.push(p));
+        let first = decode_voice(&packets[0]).unwrap();
+        assert!(first.timestamp >= 10 * FRAME as u32);
+    }
+
+    #[test]
+    fn mic_begin_sends_at_most_before_frames_with_early_flag() {
+        let mut mic = Mic::new().unwrap();
+        mic.set_frame_size(FrameSize::Ms10);
+        let quiet = [0.0f32; FRAME];
+        let mut packets = Vec::new();
+        // Fill `recent` with 4 frames while closed to `talking` (not held, quiet).
+        for _ in 0..8 {
+            mic.frame(
+                &quiet,
+                How {
+                    held: false,
+                    ..base_how()
+                },
+                |p| packets.push(p),
+            );
+        }
+        assert!(packets.is_empty());
+        // Trigger talking with held=true.
+        mic.frame(&quiet, base_how(), |p| packets.push(p));
+        assert_eq!(packets.len(), BEFORE);
+        for (idx, raw) in packets.iter().enumerate() {
+            let pkt = decode_voice(raw).unwrap();
+            let expect_early = idx + 1 < BEFORE;
+            assert_eq!(pkt.flags & VOICE_EARLY != 0, expect_early);
+        }
     }
 }

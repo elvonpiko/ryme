@@ -40,7 +40,7 @@
 | **Onboarding** | Certificate-pinned `https://ryme.chat/#…` invite links (fragment never leaves the browser), no accounts |
 | **Platforms** | Desktop clients: Windows 10+ (x64), macOS 12+ (arm64 / Intel), Linux x86_64 (Debian / Arch). Server: Linux `x86_64`, `aarch64`, `armv7` (Raspberry Pi Zero 2W, Pi 4, Pi 5) & Docker |
 
-Release **0.1.51**. See [ryme.chat/compare](https://ryme.chat/compare) for an honest comparison against Mumble, TeamSpeak, and Discord.
+Release **0.2.0**. See [ryme.chat/compare](https://ryme.chat/compare) for an honest comparison against Mumble, TeamSpeak, and Discord.
 
 ## Quick start — Server
 

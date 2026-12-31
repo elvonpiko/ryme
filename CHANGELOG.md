@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- Pure-Rust adaptive acoustic echo cancellation (AEC) with 0–400 ms delay tracking, double-talk preservation, nonlinear harmonic suppression, and rapid glitch recovery.
+- Continuous RNNoise noise suppression with `Off`, `Balanced`, and `Strong` modes so keyboard and mouse clicks are softened during active speech.
+- Optional 10 ms ultra-low-latency Opus frames, dynamic Opus frame decoding, zero-allocation limiter/cushion paths, and a tighter 10 ms jitter floor.
+- Clean cross-OS shutdown with a 1,500 ms hard-exit watchdog, wakeable audio/tray threads, minimize-to-tray when in a call, `Ctrl+Q`/`Cmd+Q` quit, and live call telemetry (`QUIC`/`TLS` badge, RTT, jitter, loss).
+- Wire protocol v2 decoupled from app version, read-mostly `VoiceRoutes` fanout without locking `World`, DSCP `EF` QoS marking on UDP and TCP sockets, `RYME_WORKERS`, `--stats`, optional `/health`, and deterministic logout ACK.
+- Strict invite URL port/hostname checks (including bracketed IPv6 links on `ryme.chat`), hardened systemd and multi-arch Docker configs, and expanded AEC/latency/fuzz/stress test suites.
+
 ## 0.1.51
 
 - The site shows a new screenshot and Open Graph image.

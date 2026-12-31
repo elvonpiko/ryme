@@ -1,7 +1,10 @@
 .git
+.github
 target
 ryme-data
 fonts
+site
+packaging
+scripts
 end-to-end
-bench/load/target
-bench/reach/target
+bench

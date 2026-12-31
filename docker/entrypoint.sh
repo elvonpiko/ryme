@@ -2,9 +2,17 @@
 # Root only long enough to hand the data directory to the ryme user.
 set -eu
 data="${RYME_DATA:-/var/lib/ryme}"
-mkdir -p "$data"
+case "${1:-}" in
+  --drop|--drop=*|--lock|--unlock|--ban|--ban=*|--unban|--unban=*|--rotate|--status|--stats|--sign-sums)
+    ;;
+  *)
+    mkdir -p "$data"
+    if [ "$(id -u)" = "0" ]; then
+      chown -R ryme:ryme "$data"
+    fi
+    ;;
+esac
 if [ "$(id -u)" = "0" ]; then
-  chown -R ryme:ryme "$data"
   exec setpriv \
     --no-new-privs \
     --reuid=ryme \

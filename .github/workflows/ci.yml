@@ -66,3 +66,13 @@ jobs:
         run: cargo fmt --check
       - name: clippy
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
+
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: check site
+        run: python3 scripts/check_site.py --require-node

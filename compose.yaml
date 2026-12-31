@@ -1,17 +1,25 @@
 # RYME_PUBLIC is the address friends can reach. Put it in a .env file
 # beside this file, for example: RYME_PUBLIC=voice.example:1542
+# RYME_WORKERS is optional; leave empty to let ryme-server auto-detect a safe
+# count for the host (for example, on a Raspberry Pi Zero 2W).
 services:
   ryme:
     image: ghcr.io/elvonpiko/ryme-server:0.1.51
     restart: unless-stopped
+    stop_grace_period: 5s
     read_only: true
     security_opt:
       - no-new-privileges:true
     pids_limit: 64
+    # Sized for small hosts such as a Raspberry Pi Zero 2W (512 MB RAM).
+    mem_limit: 128m
     environment:
       RYME_DATA: /var/lib/ryme
       RYME_BIND: 0.0.0.0:1542
       RYME_PUBLIC: ${RYME_PUBLIC:-}
+      RYME_WORKERS: ${RYME_WORKERS:-}
+      # Uncomment to expose a lightweight health endpoint (for example, 127.0.0.1:8080):
+      # RYME_HEALTH_BIND: 127.0.0.1:8080
     ports:
       - "1542:1542/udp"
       - "1542:1542/tcp"
@@ -19,5 +27,11 @@ services:
       - ryme-data:/var/lib/ryme
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=8m
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ryme-server", "--status"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
 volumes:
   ryme-data:

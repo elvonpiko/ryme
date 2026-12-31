@@ -3,7 +3,7 @@
 # stages the files this recipe installs and sets pkgver from the release.
 
 pkgname=ryme
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Self-hosted voice chat for small groups.'
 arch=('x86_64')

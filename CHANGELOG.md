@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+- Replaced custom AEC with pure-Rust WebRTC AEC3 (`sonora-aec3`) and fixed render-ring alignment for clean headset pass-through and stronger echo cancellation.
+- Locked outgoing audio to 20 ms Opus and removed the 10 ms toggle (existing configs stay backwards-compatible).
+- Hardened jitter cushion and TLS/TCP transport: 40 ms initial cushion, 35 ms TCP floor, calmer speech time-scaling, 240 ms TCP voice queue, and task abort fixes on control flush timeouts.
+- Expanded 4-speaker TLS/TCP and QUIC chaos tests, slow-TCP isolation tests, and cross-platform CI verification.
+
 ## 0.2.0
 
 - Pure-Rust adaptive acoustic echo cancellation (AEC) with 0–400 ms delay tracking, double-talk preservation, nonlinear harmonic suppression, and rapid glitch recovery.

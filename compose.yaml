@@ -4,7 +4,7 @@
 # count for the host (for example, on a Raspberry Pi Zero 2W).
 services:
   ryme:
-    image: ghcr.io/elvonpiko/ryme-server:0.2.0
+    image: ghcr.io/elvonpiko/ryme-server:0.2.1
     restart: unless-stopped
     stop_grace_period: 5s
     read_only: true

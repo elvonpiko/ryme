@@ -64,7 +64,7 @@
     </aside>
     <article class="prose" id="content">
       <h1>Docker</h1>
-      <p class="lede">TL;DR: Multi-arch image (<a href="https://github.com/elvonpiko/ryme/pkgs/container/ryme-server">ghcr.io/elvonpiko/ryme-server:0.2.0</a>), non-root, one volume, UDP + TCP <code>1542</code>.</p>
+      <p class="lede">TL;DR: Multi-arch image (<a href="https://github.com/elvonpiko/ryme/pkgs/container/ryme-server">ghcr.io/elvonpiko/ryme-server:0.2.1</a>), non-root, one volume, UDP + TCP <code>1542</code>.</p>
 
       <h2>Public IP or domain</h2>
       <p>Open <a href="/docs/reach">UDP and TCP 1542</a>, then:</p>
@@ -105,7 +105,7 @@ docker compose start
 docker compose stop
 docker run --rm -v ryme_ryme-data:/to -v "$PWD":/from alpine tar -C /to -xzf /from/ryme-data.tgz
 docker compose start</code></pre>
-      <p class="fine">Keep <code>key.der</code> private—anyone with it can impersonate your server. See the <a href="https://github.com/elvonpiko/ryme/blob/v0.2.0/Dockerfile">Dockerfile</a> for the build recipe.</p>
+      <p class="fine">Keep <code>key.der</code> private—anyone with it can impersonate your server. See the <a href="https://github.com/elvonpiko/ryme/blob/v0.2.1/Dockerfile">Dockerfile</a> for the build recipe.</p>
     </article>
   </div>
   <footer>

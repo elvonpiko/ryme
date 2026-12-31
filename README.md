@@ -49,7 +49,7 @@ Binary install (Linux, Ed25519 + SHA-256 verified):
 curl -fsSL https://ryme.chat/install | sh
 ```
 
-Or Docker ([ghcr.io/elvonpiko/ryme-server:0.2.0](https://github.com/elvonpiko/ryme/pkgs/container/ryme-server)):
+Or Docker ([ghcr.io/elvonpiko/ryme-server:0.2.1](https://github.com/elvonpiko/ryme/pkgs/container/ryme-server)):
 
 ```sh
 mkdir ryme && cd ryme

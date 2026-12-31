@@ -14,6 +14,20 @@ mod invite;
 mod tcp;
 mod voice;
 
+/// Wire protocol version spoken by control and voice frames.
+///
+/// Client patch, UI, and release updates remain compatible with existing
+/// self-hosted servers as long as `PROTOCOL_VERSION` matches.
+pub const PROTOCOL_VERSION: u16 = 2;
+
+/// Package version string for diagnostics only. Never compared during handshakes.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Returns `true` when a peer speaking `remote` is wire-compatible with this build.
+pub const fn protocol_compatible(remote: u16) -> bool {
+    remote == PROTOCOL_VERSION
+}
+
 pub use control::{
     clean_label, ClientMsg, Member, ServerMsg, MAX_CHANNEL, MAX_CHAT, MAX_NAME, NAME_BYTES,
 };
@@ -41,4 +55,25 @@ pub enum ProtoError {
     Invalid,
     #[error("codec")]
     Codec,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_version_matches_voice_wire_version() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(u16::from(VOICE_VERSION), PROTOCOL_VERSION);
+        assert!(!APP_VERSION.is_empty());
+    }
+
+    #[test]
+    fn protocol_compatible_accepts_only_matching_wire_version() {
+        assert!(protocol_compatible(PROTOCOL_VERSION));
+        assert!(!protocol_compatible(PROTOCOL_VERSION - 1));
+        assert!(!protocol_compatible(PROTOCOL_VERSION + 1));
+        assert!(!protocol_compatible(0));
+        assert!(!protocol_compatible(u16::MAX));
+    }
 }

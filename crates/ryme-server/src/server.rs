@@ -13,6 +13,37 @@ use crate::identity::{self, Door, Identity};
 use crate::session;
 use crate::ServerError;
 
+#[derive(Clone)]
+pub struct HealthHandle {
+    world: Arc<std::sync::Mutex<session::World>>,
+}
+
+impl HealthHandle {
+    /// Returns `(rooms, users)`.
+    pub fn routes_stats(&self) -> (usize, usize) {
+        let (rooms, users, _) = session::stats(&self.world);
+        (rooms, users)
+    }
+
+    pub fn health_json(&self, workers: usize, start: std::time::Instant) -> String {
+        let (rooms, users) = self.routes_stats();
+        format_health_json(workers, users, rooms, start.elapsed().as_secs())
+    }
+}
+
+pub fn format_health_json(workers: usize, users: usize, rooms: usize, uptime_s: u64) -> String {
+    format!(
+        "{{\"ok\":true,\"release\":\"{}\",\"protocol_version\":{},\"workers\":{},\"rss_kb\":{},\"users\":{},\"rooms\":{},\"uptime_s\":{}}}",
+        crate::RELEASE,
+        ryme_proto::PROTOCOL_VERSION,
+        workers,
+        crate::rss_kb(),
+        users,
+        rooms,
+        uptime_s,
+    )
+}
+
 pub struct Server {
     endpoint: quinn::Endpoint,
     tcp: tokio::net::TcpListener,
@@ -68,6 +99,23 @@ impl Server {
 
     pub fn pass(&self) -> [u8; 32] {
         self.pass
+    }
+
+    /// Returns `(rooms, users)`.
+    pub fn routes_stats(&self) -> (usize, usize) {
+        let (rooms, users, _) = session::stats(&self.world);
+        (rooms, users)
+    }
+
+    pub fn health_json(&self, workers: usize, start: std::time::Instant) -> String {
+        let (rooms, users) = self.routes_stats();
+        format_health_json(workers, users, rooms, start.elapsed().as_secs())
+    }
+
+    pub fn health_handle(&self) -> HealthHandle {
+        HealthHandle {
+            world: Arc::clone(&self.world),
+        }
     }
 
     pub fn invite(&self, host: &str) -> String {
@@ -142,6 +190,7 @@ impl Server {
                     tokio::spawn(async move {
                         let handshake = async {
                             stream.set_nodelay(true).map_err(|_| ())?;
+                            crate::transport::set_dscp_ef_tcp(&stream);
                             crate::transport::limit_unsent(&stream);
                             match tokio::time::timeout(Duration::from_secs(5), acceptor.accept(stream)).await {
                                 Ok(Ok(tls)) => Ok(tls),
@@ -190,7 +239,16 @@ fn listen(addr: SocketAddr, identity: &Identity) -> Result<quinn::Endpoint, Serv
         .map_err(|err| ServerError::Message(err.to_string()))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic));
     server.transport_config(Arc::new(crate::transport::quic()));
-    quinn::Endpoint::server(server, addr).map_err(|err| ServerError::Message(err.to_string()))
+    let socket =
+        std::net::UdpSocket::bind(addr).map_err(|err| ServerError::Message(err.to_string()))?;
+    crate::transport::set_dscp_ef_udp(&socket);
+    quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|err| ServerError::Message(err.to_string()))
 }
 
 fn listen_tcp(addr: SocketAddr) -> Result<tokio::net::TcpListener, ServerError> {

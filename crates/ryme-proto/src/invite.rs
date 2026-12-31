@@ -45,6 +45,14 @@ pub fn parse_invite(raw: &str) -> Result<Invite, ProtoError> {
         return Err(ProtoError::Invalid);
     }
     let (host, port) = split_place(place)?;
+    if host.is_empty()
+        || host.len() > 253
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'[' || b == b']')
+    {
+        return Err(ProtoError::Invalid);
+    }
     let (fingerprint, pass) = decode_token(token)?;
     Ok(Invite {
         host,
@@ -74,12 +82,10 @@ fn split_place(place: &str) -> Result<(String, u16), ProtoError> {
         return Err(ProtoError::Invalid);
     }
     if let Some((host, port)) = place.rsplit_once(':') {
-        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-            if host.is_empty() {
-                return Err(ProtoError::Invalid);
-            }
-            return Ok((host.to_string(), parse_port(port)?));
+        if host.is_empty() {
+            return Err(ProtoError::Invalid);
         }
+        return Ok((host.to_string(), parse_port(port)?));
     }
     Ok((place.to_string(), DEFAULT_PORT))
 }

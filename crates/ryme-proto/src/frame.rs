@@ -5,7 +5,10 @@ use crate::ProtoError;
 
 /// A full room is 32 names of 128 bytes, plus member fields and 16 room names.
 pub const MAX_FRAME: usize = 16384;
+/// Control wire version. Matches [`crate::PROTOCOL_VERSION`]; app/release
+/// version strings are never compared on the wire.
 const CONTROL_VERSION: u8 = 2;
+const _: () = assert!(CONTROL_VERSION as u16 == crate::PROTOCOL_VERSION);
 /// A refusal is written the way the first version wrote it and read from any
 /// version. Otherwise "you need another version" is the message that cannot be
 /// read by the person who needs it.
@@ -105,6 +108,12 @@ fn decode_body<T: DeserializeOwned>(buf: &[u8]) -> Result<(T, usize), ProtoError
 mod tests {
     use super::*;
     use crate::control::ClientMsg;
+
+    #[test]
+    fn control_version_matches_protocol_version() {
+        assert_eq!(u16::from(CONTROL_VERSION), crate::PROTOCOL_VERSION);
+        assert_eq!(REFUSAL_VERSION, 1);
+    }
 
     #[test]
     fn a_refusal_is_read_across_versions_and_nothing_else_is() {

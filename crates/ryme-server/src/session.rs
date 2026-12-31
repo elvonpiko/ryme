@@ -54,11 +54,49 @@ struct Pipes {
     close: Sender<()>,
 }
 
+#[derive(Clone)]
+pub(crate) struct Recipient {
+    pub(crate) id: u32,
+    pub(crate) voice: FairSender<Bytes>,
+}
+
+/// Precomputed speaker -> recipient snapshot read on the voice hot path under a
+/// shared `RwLock`, avoiding the global `Mutex<World>` on every datagram.
+pub(crate) struct VoiceRoutes {
+    table: std::sync::RwLock<HashMap<u32, Arc<[Recipient]>>>,
+}
+
+impl VoiceRoutes {
+    fn new() -> Self {
+        Self {
+            table: std::sync::RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn targets(&self, from: u32) -> Option<Arc<[Recipient]>> {
+        let table = self
+            .table
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        table.get(&from).cloned()
+    }
+
+    fn replace(&self, next: HashMap<u32, Arc<[Recipient]>>) {
+        let mut table = self
+            .table
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *table = next;
+    }
+}
+
 pub(crate) struct World {
     hub: Hub,
     pipes: HashMap<u32, Pipes>,
+    routes: Arc<VoiceRoutes>,
     data: Option<std::path::PathBuf>,
     published: Option<Published>,
+    started: Instant,
 }
 
 struct Published {
@@ -85,12 +123,50 @@ impl World {
         Self {
             hub,
             pipes: HashMap::new(),
+            routes: Arc::new(VoiceRoutes::new()),
             data,
             published: None,
+            started: Instant::now(),
         }
     }
 
+    pub(crate) fn voice_routes(&self) -> Arc<VoiceRoutes> {
+        Arc::clone(&self.routes)
+    }
+
+    pub(crate) fn stats(&self) -> (usize, usize, u64) {
+        (
+            self.hub.room_count(),
+            self.hub.user_count(),
+            self.started.elapsed().as_secs(),
+        )
+    }
+
+    fn sync_voice_routes(&self) {
+        let map = self.hub.voice_route_map();
+        let mut next = HashMap::with_capacity(map.len());
+        for (speaker, peer_ids) in map {
+            let recipients: Arc<[Recipient]> = peer_ids
+                .into_iter()
+                .filter_map(|peer_id| {
+                    self.pipes.get(&peer_id).map(|pipes| Recipient {
+                        id: peer_id,
+                        voice: pipes.voice.clone(),
+                    })
+                })
+                .collect();
+            if !recipients.is_empty() {
+                next.insert(speaker, recipients);
+            }
+        }
+        self.routes.replace(next);
+    }
+
     fn handle(&mut self, user: Option<u32>, msg: ClientMsg, pipes: &Pipes) -> Option<u32> {
+        let affects_routes = !matches!(
+            msg,
+            ClientMsg::Chat { .. } | ClientMsg::Ping { .. } | ClientMsg::Probe { .. }
+        );
         let admitted = if user.is_none() {
             if let ClientMsg::Hello { name, card, .. } = &msg {
                 Some((name.clone(), *card))
@@ -110,29 +186,17 @@ impl World {
             }
         }
         if let Some(id) = step.user_id {
-            self.pipes.insert(id, pipes.clone());
+            if self.hub.has_user(id) {
+                self.pipes.insert(id, pipes.clone());
+            } else {
+                self.pipes.remove(&id);
+            }
+        }
+        if affects_routes {
+            self.sync_voice_routes();
         }
         self.dispatch(&step, pipes);
         step.user_id
-    }
-
-    /// Stamp the speaker and clone each listener's queue. The caller offers
-    /// outside the world lock, so one slow queue does not stall the room.
-    fn route_voice(&mut self, from: u32, packet: Bytes) -> Vec<(FairSender<Bytes>, Bytes)> {
-        let mut packet = packet.to_vec();
-        if stamp_speaker(&mut packet, from).is_err() {
-            return Vec::new();
-        }
-        let targets = self.hub.voice_targets(from, &packet);
-        let packet = Bytes::from(packet);
-        targets
-            .into_iter()
-            .filter_map(|id| {
-                self.pipes
-                    .get(&id)
-                    .map(|pipes| (pipes.voice.clone(), packet.clone()))
-            })
-            .collect()
     }
 
     fn allow(&mut self, name: &str) {
@@ -141,11 +205,13 @@ impl World {
 
     fn replace_rooms(&mut self, rooms: Vec<String>) {
         self.hub.replace_rooms(rooms);
+        self.sync_voice_routes();
     }
 
     fn disconnect(&mut self, id: u32) {
         let notices = self.hub.disconnect(id);
         self.pipes.remove(&id);
+        self.sync_voice_routes();
         for (peer, msg) in notices {
             if let Some(pipes) = self.pipes.get(&peer) {
                 offer_control(pipes, msg);
@@ -159,6 +225,7 @@ impl World {
         }
         let notices = self.hub.forget(id);
         self.pipes.remove(&id);
+        self.sync_voice_routes();
         for (peer, msg) in notices {
             if let Some(pipes) = self.pipes.get(&peer) {
                 offer_control(pipes, msg);
@@ -324,6 +391,13 @@ impl Drop for ConnectionSeat {
     }
 }
 
+#[derive(Debug)]
+enum FrameAction {
+    Continue,
+    Close,
+    FlushAndClose,
+}
+
 pub async fn run(conn: quinn::Connection, world: Arc<Mutex<World>>) {
     let peer = conn.remote_address();
     tracing::info!(%peer, "connected");
@@ -347,12 +421,13 @@ pub async fn run(conn: quinn::Connection, world: Arc<Mutex<World>>) {
     };
     let control_task = tokio::spawn(write_control(send, control_rx, fail_tx.clone()));
     let voice_task = tokio::spawn(write_datagrams(conn.clone(), voice_rx, fail_tx));
+    let routes = world.lock().expect("hub").voice_routes();
 
     let mut user_id = None;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 2048];
     let mut pace = Pace::new();
-    let mut tell_version = false;
+    let mut flush_control = false;
     loop {
         if user_id.is_none() && tokio::time::Instant::now() >= admitted {
             break;
@@ -370,12 +445,12 @@ pub async fn run(conn: quinn::Connection, world: Arc<Mutex<World>>) {
                         }
                         match drain_frames(&mut buf, &world, &mut user_id, &pipes, &mut pace, None)
                         {
-                            Ok(true) => {}
-                            Err(ProtoError::Version) => {
-                                tell_version = true;
+                            Ok(FrameAction::Continue) => {}
+                            Ok(FrameAction::FlushAndClose) | Err(ProtoError::Version) => {
+                                flush_control = true;
                                 break;
                             }
-                            Ok(false) | Err(_) => break,
+                            Ok(FrameAction::Close) | Err(_) => break,
                         }
                     }
                     _ => break,
@@ -396,7 +471,7 @@ pub async fn run(conn: quinn::Connection, world: Arc<Mutex<World>>) {
                             continue;
                         }
                         let Some(id) = user_id else { continue };
-                        deliver_voice(&world, id, packet);
+                        deliver_voice(&routes, id, packet);
                     }
                     Err(_) => break,
                 }
@@ -408,8 +483,14 @@ pub async fn run(conn: quinn::Connection, world: Arc<Mutex<World>>) {
         world.lock().expect("hub").disconnect(id);
     }
     drop(pipes);
-    if tell_version {
+    if flush_control {
         let _ = tokio::time::timeout(Duration::from_millis(400), control_task).await;
+        // Give the peer a moment to receive the finished control stream
+        // (version Reject or logout Left) before APPLICATION_CLOSE tears down QUIC.
+        tokio::select! {
+            _ = conn.closed() => {}
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
     } else {
         control_task.abort();
     }
@@ -425,17 +506,20 @@ fn drain_frames(
     pipes: &Pipes,
     pace: &mut Pace,
     pong: Option<&watch::Sender<Option<u64>>>,
-) -> Result<bool, ProtoError> {
+) -> Result<FrameAction, ProtoError> {
     loop {
         match take_client_frame(buf) {
             Err(ProtoError::Version) => {
                 let _ = pipes.control.try_send(ServerMsg::Reject {
-                    reason: "this server speaks a different Ryme version".into(),
+                    reason: format!(
+                        "incompatible protocol version (server speaks protocol v{})",
+                        ryme_proto::PROTOCOL_VERSION
+                    ),
                 });
                 return Err(ProtoError::Version);
             }
             Err(err) => return Err(err),
-            Ok(None) => return Ok(true),
+            Ok(None) => return Ok(FrameAction::Continue),
             Ok(Some((ClientFrame::Refused, n))) => {
                 buf.drain(..n);
                 // A bad line is a no. It is not a reason to drop the call.
@@ -460,7 +544,7 @@ fn drain_frames(
                     // A probe must not take the seat. The live call stays up
                     // until a datagram echo has proved this path.
                     if !pace.allow(false) {
-                        return Ok(false);
+                        return Ok(FrameAction::Close);
                     }
                     let ack = world.lock().expect("hub").hub.admits(&pass);
                     let reply = if ack {
@@ -474,11 +558,18 @@ fn drain_frames(
                     continue;
                 }
                 if !pace.allow(false) {
-                    return Ok(false);
+                    return Ok(FrameAction::Close);
                 }
+                let is_logout = matches!(msg, ClientMsg::Logout);
                 let mut world = world.lock().expect("hub");
                 if let Some(id) = world.handle(*user_id, msg, pipes) {
                     *user_id = Some(id);
+                }
+                if is_logout {
+                    // World::handle called hub.forget(id), removed pipes, and queued
+                    // ServerMsg::Left. Clear user_id so teardown does not run disconnect.
+                    *user_id = None;
+                    return Ok(FrameAction::FlushAndClose);
                 }
             }
         }
@@ -504,6 +595,7 @@ async fn write_control(
             break;
         }
     }
+    let _ = send.finish();
 }
 
 async fn write_datagrams(
@@ -526,16 +618,31 @@ async fn write_datagrams(
     }
 }
 
-fn deliver_voice(world: &Arc<Mutex<World>>, from: u32, packet: Bytes) {
-    let routed = {
-        let mut world = world.lock().expect("hub");
-        world.route_voice(from, packet)
+fn deliver_voice(routes: &VoiceRoutes, from: u32, packet: Bytes) {
+    if !ryme_proto::voice_ok(&packet) {
+        return;
+    }
+    let Some(targets) = routes.targets(from) else {
+        return;
     };
-    for (voice, packet) in routed {
-        offer_voice(&voice, packet);
+    if targets.is_empty() {
+        return;
+    }
+    let mut mut_buf = match packet.try_into_mut() {
+        Ok(buf) => buf,
+        Err(shared) => bytes::BytesMut::from(&shared[..]),
+    };
+    if stamp_speaker(&mut mut_buf, from).is_err() {
+        return;
+    }
+    let stamped = mut_buf.freeze();
+    for recipient in targets.iter() {
+        debug_assert_ne!(recipient.id, from);
+        recipient.voice.offer(from, stamped.clone());
     }
 }
 
+#[cfg(test)]
 fn offer_voice(voice: &FairSender<Bytes>, packet: Bytes) {
     let Some(speaker) = packet.get(1..5) else {
         return;
@@ -564,13 +671,14 @@ where
     };
     let (pong_tx, pong_rx) = watch::channel(None::<u64>);
     let writer = tokio::spawn(write_tcp(write, control_rx, voice_rx, fail_tx, pong_rx));
+    let routes = world.lock().expect("hub").voice_routes();
 
     let admitted = tokio::time::Instant::now() + ADMIT_WAIT;
     let mut user_id = None;
-    let mut buf = Vec::new();
+    let mut buf = bytes::BytesMut::new();
     let mut tmp = [0u8; 2048];
     let mut pace = Pace::new();
-    let mut tell_version = false;
+    let mut flush_control = false;
     loop {
         if user_id.is_none() && tokio::time::Instant::now() >= admitted {
             break;
@@ -586,14 +694,21 @@ where
                 match read {
                     Ok(n) if n > 0 => {
                         buf.extend_from_slice(&tmp[..n]);
-                        match drain_tcp(&mut buf, &world, &mut user_id, &pipes, &mut pace, &pong_tx)
-                        {
-                            Ok(true) => {}
-                            Err(ProtoError::Version) => {
-                                tell_version = true;
+                        match drain_tcp(
+                            &mut buf,
+                            &world,
+                            &routes,
+                            &mut user_id,
+                            &pipes,
+                            &mut pace,
+                            &pong_tx,
+                        ) {
+                            Ok(FrameAction::Continue) => {}
+                            Ok(FrameAction::FlushAndClose) | Err(ProtoError::Version) => {
+                                flush_control = true;
                                 break;
                             }
-                            Ok(false) | Err(_) => break,
+                            Ok(FrameAction::Close) | Err(_) => break,
                         }
                     }
                     _ => break,
@@ -606,7 +721,7 @@ where
         world.lock().expect("hub").disconnect(id);
     }
     drop(pipes);
-    if tell_version {
+    if flush_control {
         let _ = tokio::time::timeout(Duration::from_millis(400), writer).await;
     } else {
         writer.abort();
@@ -615,29 +730,34 @@ where
 }
 
 fn drain_tcp(
-    buf: &mut Vec<u8>,
+    buf: &mut bytes::BytesMut,
     world: &Arc<Mutex<World>>,
+    routes: &VoiceRoutes,
     user_id: &mut Option<u32>,
     pipes: &Pipes,
     pace: &mut Pace,
     pong: &watch::Sender<Option<u64>>,
-) -> Result<bool, ProtoError> {
+) -> Result<FrameAction, ProtoError> {
+    use bytes::Buf;
     loop {
-        let frame = match decode_tagged(buf) {
-            Ok(Some((tag, payload, n))) => {
-                let owned = payload.to_vec();
-                buf.drain(..n);
-                (tag, owned)
-            }
-            Ok(None) => return Ok(true),
-            Err(_) => return Ok(false),
+        let (tag, consumed) = match decode_tagged(buf) {
+            Ok(Some((tag, _payload, n))) => (tag, n),
+            Ok(None) => return Ok(FrameAction::Continue),
+            Err(_) => return Ok(FrameAction::Close),
         };
-        match frame.0 {
+        let mut frame = if consumed == buf.len() {
+            std::mem::take(buf)
+        } else {
+            buf.split_to(consumed)
+        };
+        frame.advance(3);
+        match tag {
             TCP_CONTROL => {
-                let mut body = frame.1;
+                let mut body = frame.to_vec();
                 match drain_frames(&mut body, world, user_id, pipes, pace, Some(pong)) {
-                    Ok(true) if body.is_empty() => {}
-                    Ok(_) => return Ok(false),
+                    Ok(FrameAction::Continue) if body.is_empty() => {}
+                    Ok(FrameAction::FlushAndClose) => return Ok(FrameAction::FlushAndClose),
+                    Ok(_) => return Ok(FrameAction::Close),
                     Err(err) => return Err(err),
                 }
             }
@@ -646,9 +766,9 @@ fn drain_tcp(
                     continue;
                 }
                 let Some(id) = *user_id else { continue };
-                deliver_voice(world, id, Bytes::from(frame.1));
+                deliver_voice(routes, id, frame.freeze());
             }
-            _ => return Ok(false),
+            _ => return Ok(FrameAction::Close),
         }
     }
 }
@@ -790,6 +910,10 @@ pub(crate) fn replace_rooms(world: &Mutex<World>, rooms: Vec<String>) {
     world.lock().expect("hub").replace_rooms(rooms);
 }
 
+pub(crate) fn stats(world: &Mutex<World>) -> (usize, usize, u64) {
+    world.lock().expect("hub").stats()
+}
+
 pub(crate) fn note_published(world: &Mutex<World>, fingerprint: [u8; 32], host: String, port: u16) {
     world.lock().expect("hub").published = Some(Published {
         fingerprint,
@@ -842,11 +966,15 @@ fn apply_host(text: &str, world: &Mutex<World>) -> String {
     } else if text == "status" {
         let rows = hub.hub.roster();
         let mut lines = vec![format!(
-            "ok release={} people={} locked={} rooms={}",
+            "ok release={} people={} users={} locked={} rooms={} protocol_version={} rss_kb={} uptime_s={}",
             crate::RELEASE,
             rows.len(),
+            rows.len(),
             hub.hub.is_locked(),
-            hub.hub.room_count()
+            hub.hub.room_count(),
+            ryme_proto::PROTOCOL_VERSION,
+            crate::rss_kb(),
+            hub.started.elapsed().as_secs(),
         )];
         for (id, name, room) in rows {
             lines.push(format!("{id}\t{name}\t{room}"));
@@ -971,8 +1099,426 @@ mod tests {
         let status = apply_host("status", &world);
         assert!(status.starts_with("ok release="), "{status}");
         assert!(status.contains("people=0"));
+        assert!(status.contains("users=0"));
+        assert!(status.contains("rooms=1"));
+        assert!(status.contains(&format!(
+            "protocol_version={}",
+            ryme_proto::PROTOCOL_VERSION
+        )));
+        assert!(status.contains("rss_kb="));
+        assert!(status.contains("uptime_s="));
         assert!(status.contains("locked=false"));
         assert!(!status.contains("ticket"));
+    }
+
+    struct TestSeat {
+        pipes: Pipes,
+        _control_rx: Receiver<ServerMsg>,
+        voice_rx: FairReceiver<Bytes>,
+        close_rx: Receiver<()>,
+    }
+
+    fn test_seat() -> TestSeat {
+        let (control, control_rx) = tokio::sync::mpsc::channel(8);
+        let (voice, voice_rx) = queue::fair(4, 16, queue::VOICE_MAX_AGE);
+        let (close, close_rx) = tokio::sync::mpsc::channel(1);
+        TestSeat {
+            pipes: Pipes {
+                control,
+                voice,
+                close,
+            },
+            _control_rx: control_rx,
+            voice_rx,
+            close_rx,
+        }
+    }
+
+    fn valid_voice(claimed_speaker: u32, seq: u32) -> Bytes {
+        Bytes::from(
+            ryme_proto::encode_voice(&ryme_proto::VoicePacket {
+                speaker: claimed_speaker,
+                seq,
+                timestamp: seq * 960,
+                flags: 0,
+                payload: vec![seq as u8, 2, 3],
+            })
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn voice_routes_stay_consistent_across_lifecycle_and_rooms() {
+        let world = world([7; 32], None);
+        let routes = world.lock().expect("hub").voice_routes();
+        world.lock().expect("hub").allow("Ranked");
+
+        let mut mara_seat = test_seat();
+        let mut jonas_seat = test_seat();
+        let mut kit_seat = test_seat();
+
+        let mara = world
+            .lock()
+            .expect("hub")
+            .handle(
+                None,
+                ClientMsg::Hello {
+                    name: "Mara".into(),
+                    card: 1,
+                    pass: [7; 32],
+                    resume: [0; 32],
+                },
+                &mara_seat.pipes,
+            )
+            .unwrap();
+        let mara_resume = match mara_seat._control_rx.try_recv().unwrap() {
+            ServerMsg::Welcome { resume, .. } => resume,
+            other => panic!("expected welcome, got {other:?}"),
+        };
+        let jonas = world
+            .lock()
+            .expect("hub")
+            .handle(
+                None,
+                ClientMsg::Hello {
+                    name: "Jonas".into(),
+                    card: 2,
+                    pass: [7; 32],
+                    resume: [0; 32],
+                },
+                &jonas_seat.pipes,
+            )
+            .unwrap();
+        let kit = world
+            .lock()
+            .expect("hub")
+            .handle(
+                None,
+                ClientMsg::Hello {
+                    name: "Kit".into(),
+                    card: 3,
+                    pass: [7; 32],
+                    resume: [0; 32],
+                },
+                &kit_seat.pipes,
+            )
+            .unwrap();
+
+        assert!(routes.targets(mara).is_none());
+        world.lock().expect("hub").handle(
+            Some(mara),
+            ClientMsg::Join {
+                channel: "Lobby".into(),
+            },
+            &mara_seat.pipes,
+        );
+        // Alone in room: omitted so hot path drops immediately.
+        assert!(routes.targets(mara).is_none());
+
+        world.lock().expect("hub").handle(
+            Some(jonas),
+            ClientMsg::Join {
+                channel: "Lobby".into(),
+            },
+            &jonas_seat.pipes,
+        );
+        world.lock().expect("hub").handle(
+            Some(kit),
+            ClientMsg::Join {
+                channel: "Ranked".into(),
+            },
+            &kit_seat.pipes,
+        );
+        let mara_targets = routes.targets(mara).unwrap();
+        assert_eq!(mara_targets.len(), 1);
+        assert_eq!(mara_targets[0].id, jonas);
+        assert!(routes.targets(kit).is_none());
+
+        // Forwarded packet stamps real speaker and skips other rooms.
+        deliver_voice(&routes, mara, valid_voice(999, 1));
+        let (speaker, got) = jonas_seat.voice_rx.recv().await.unwrap();
+        assert_eq!(speaker, mara);
+        assert_eq!(ryme_proto::decode_voice(&got).unwrap().speaker, mara);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), kit_seat.voice_rx.recv())
+                .await
+                .is_err()
+        );
+
+        // Invalid packet drops before routing.
+        deliver_voice(&routes, mara, Bytes::from_static(&[0, 1, 2]));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), jonas_seat.voice_rx.recv())
+                .await
+                .is_err()
+        );
+
+        // Mute removes speaker entry; unmute restores it.
+        world.lock().expect("hub").handle(
+            Some(mara),
+            ClientMsg::Mute { muted: true },
+            &mara_seat.pipes,
+        );
+        assert!(routes.targets(mara).is_none());
+        deliver_voice(&routes, mara, valid_voice(mara, 2));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), jonas_seat.voice_rx.recv())
+                .await
+                .is_err()
+        );
+        world.lock().expect("hub").handle(
+            Some(mara),
+            ClientMsg::Mute { muted: false },
+            &mara_seat.pipes,
+        );
+        assert!(routes.targets(mara).is_some());
+
+        // Deafen removes listener from peers' targets; deafened user can still talk.
+        world.lock().expect("hub").handle(
+            Some(jonas),
+            ClientMsg::Deafen { deafened: true },
+            &jonas_seat.pipes,
+        );
+        assert!(routes.targets(mara).is_none());
+        assert_eq!(routes.targets(jonas).unwrap()[0].id, mara);
+        world.lock().expect("hub").handle(
+            Some(jonas),
+            ClientMsg::Deafen { deafened: false },
+            &jonas_seat.pipes,
+        );
+        assert_eq!(routes.targets(mara).unwrap()[0].id, jonas);
+
+        // Leave clears routes for the room.
+        world
+            .lock()
+            .expect("hub")
+            .handle(Some(mara), ClientMsg::Leave, &mara_seat.pipes);
+        assert!(routes.targets(mara).is_none());
+        assert!(routes.targets(jonas).is_none());
+
+        // Rejoin then replace via resume secret closes old session and swaps routes.
+        world.lock().expect("hub").handle(
+            Some(mara),
+            ClientMsg::Join {
+                channel: "Lobby".into(),
+            },
+            &mara_seat.pipes,
+        );
+        let mara2_seat = test_seat();
+        let mara2 = world
+            .lock()
+            .expect("hub")
+            .handle(
+                None,
+                ClientMsg::Hello {
+                    name: "Mara".into(),
+                    card: 1,
+                    pass: [7; 32],
+                    resume: mara_resume,
+                },
+                &mara2_seat.pipes,
+            )
+            .unwrap();
+        assert_eq!(mara_seat.close_rx.try_recv(), Ok(()));
+        assert!(routes.targets(mara).is_none());
+        assert!(routes.targets(jonas).is_none());
+        world.lock().expect("hub").handle(
+            Some(mara2),
+            ClientMsg::Join {
+                channel: "Lobby".into(),
+            },
+            &mara2_seat.pipes,
+        );
+        assert_eq!(routes.targets(jonas).unwrap()[0].id, mara2);
+
+        // Kick clears routes.
+        world.lock().expect("hub").kick(mara2);
+        assert!(routes.targets(mara2).is_none());
+        assert!(routes.targets(jonas).is_none());
+
+        // Logout clears routes and drops pipes entry.
+        let mut mara3_seat = test_seat();
+        let mara3 = world
+            .lock()
+            .expect("hub")
+            .handle(
+                None,
+                ClientMsg::Hello {
+                    name: "Mara".into(),
+                    card: 1,
+                    pass: [7; 32],
+                    resume: [0; 32],
+                },
+                &mara3_seat.pipes,
+            )
+            .unwrap();
+        world.lock().expect("hub").handle(
+            Some(mara3),
+            ClientMsg::Join {
+                channel: "Lobby".into(),
+            },
+            &mara3_seat.pipes,
+        );
+        assert!(routes.targets(mara3).is_some());
+        world
+            .lock()
+            .expect("hub")
+            .handle(Some(mara3), ClientMsg::Logout, &mara3_seat.pipes);
+        assert!(routes.targets(mara3).is_none());
+        assert!(routes.targets(jonas).is_none());
+        assert!(!world.lock().expect("hub").pipes.contains_key(&mara3));
+        assert!(mara3_seat._control_rx.try_recv().is_ok());
+
+        // Disconnect clears routes.
+        let mara4_seat = test_seat();
+        let mara4 = world
+            .lock()
+            .expect("hub")
+            .handle(
+                None,
+                ClientMsg::Hello {
+                    name: "Mara".into(),
+                    card: 1,
+                    pass: [7; 32],
+                    resume: [0; 32],
+                },
+                &mara4_seat.pipes,
+            )
+            .unwrap();
+        world.lock().expect("hub").handle(
+            Some(mara4),
+            ClientMsg::Join {
+                channel: "Lobby".into(),
+            },
+            &mara4_seat.pipes,
+        );
+        world.lock().expect("hub").disconnect(mara4);
+        assert!(routes.targets(mara4).is_none());
+        assert!(routes.targets(jonas).is_none());
+
+        // replace_rooms preserves existing consistency.
+        world
+            .lock()
+            .expect("hub")
+            .replace_rooms(vec!["Lobby".into(), "Night".into()]);
+        assert!(routes.targets(jonas).is_none());
+    }
+
+    #[tokio::test]
+    async fn deliver_voice_stamps_shared_bytes_without_mutating_caller_copy() {
+        let world = world([7; 32], None);
+        let routes = world.lock().expect("hub").voice_routes();
+        let mara_seat = test_seat();
+        let mut jonas_seat = test_seat();
+        let mara = world
+            .lock()
+            .expect("hub")
+            .handle(
+                None,
+                ClientMsg::Hello {
+                    name: "Mara".into(),
+                    card: 1,
+                    pass: [7; 32],
+                    resume: [0; 32],
+                },
+                &mara_seat.pipes,
+            )
+            .unwrap();
+        let jonas = world
+            .lock()
+            .expect("hub")
+            .handle(
+                None,
+                ClientMsg::Hello {
+                    name: "Jonas".into(),
+                    card: 2,
+                    pass: [7; 32],
+                    resume: [0; 32],
+                },
+                &jonas_seat.pipes,
+            )
+            .unwrap();
+        for (id, pipes) in [(mara, &mara_seat.pipes), (jonas, &jonas_seat.pipes)] {
+            world.lock().expect("hub").handle(
+                Some(id),
+                ClientMsg::Join {
+                    channel: "Lobby".into(),
+                },
+                pipes,
+            );
+        }
+        let original = valid_voice(777, 9);
+        deliver_voice(&routes, mara, original.clone());
+        let (_speaker, got) = jonas_seat.voice_rx.recv().await.unwrap();
+        assert_eq!(ryme_proto::decode_voice(&original).unwrap().speaker, 777);
+        assert_eq!(ryme_proto::decode_voice(&got).unwrap().speaker, mara);
+    }
+
+    #[tokio::test]
+    async fn drain_tcp_forwards_voice_and_stamps_speaker() {
+        let world = world([7; 32], None);
+        let routes = world.lock().expect("hub").voice_routes();
+        let mara_seat = test_seat();
+        let mut jonas_seat = test_seat();
+        let mara = world
+            .lock()
+            .expect("hub")
+            .handle(
+                None,
+                ClientMsg::Hello {
+                    name: "Mara".into(),
+                    card: 1,
+                    pass: [7; 32],
+                    resume: [0; 32],
+                },
+                &mara_seat.pipes,
+            )
+            .unwrap();
+        let jonas = world
+            .lock()
+            .expect("hub")
+            .handle(
+                None,
+                ClientMsg::Hello {
+                    name: "Jonas".into(),
+                    card: 2,
+                    pass: [7; 32],
+                    resume: [0; 32],
+                },
+                &jonas_seat.pipes,
+            )
+            .unwrap();
+        for (id, pipes) in [(mara, &mara_seat.pipes), (jonas, &jonas_seat.pipes)] {
+            world.lock().expect("hub").handle(
+                Some(id),
+                ClientMsg::Join {
+                    channel: "Lobby".into(),
+                },
+                pipes,
+            );
+        }
+        let mut buf =
+            bytes::BytesMut::from(&encode_tagged(TCP_VOICE, &valid_voice(555, 3)).unwrap()[..]);
+        let (pong_tx, _pong_rx) = watch::channel(None);
+        let mut pace = Pace::new();
+        let mut user_id = Some(mara);
+        assert!(matches!(
+            drain_tcp(
+                &mut buf,
+                &world,
+                &routes,
+                &mut user_id,
+                &mara_seat.pipes,
+                &mut pace,
+                &pong_tx,
+            )
+            .unwrap(),
+            FrameAction::Continue
+        ));
+        assert!(buf.is_empty());
+        let (speaker, got) = jonas_seat.voice_rx.recv().await.unwrap();
+        assert_eq!(speaker, mara);
+        assert_eq!(ryme_proto::decode_voice(&got).unwrap().speaker, mara);
     }
 
     #[tokio::test]

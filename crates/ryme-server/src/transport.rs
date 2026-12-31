@@ -70,6 +70,9 @@ pub fn quic() -> quinn::TransportConfig {
     transport
 }
 
+/// DSCP Expedited Forwarding (EF, PHB 46 << 2) for low-latency voice packets.
+const DSCP_EF: i32 = 0xB8;
+
 /// Keep unsent voice out of the kernel, where it cannot be dropped once it is
 /// late.
 ///
@@ -102,4 +105,119 @@ pub fn limit_unsent(stream: &tokio::net::TcpStream) {
     // Windows has no such limit and keeps its own small default buffer.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = stream;
+}
+
+/// Mark a TCP voice socket with DSCP EF (`0xB8`) on a best-effort basis.
+pub fn set_dscp_ef_tcp(stream: &tokio::net::TcpStream) {
+    let is_ipv6 = stream.local_addr().is_ok_and(|addr| addr.is_ipv6());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        set_dscp_ef_fd(stream.as_raw_fd(), is_ipv6);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        set_dscp_ef_socket(stream.as_raw_socket() as usize, is_ipv6);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let _ = (stream, is_ipv6);
+}
+
+/// Mark a UDP voice socket with DSCP EF (`0xB8`) on a best-effort basis.
+pub fn set_dscp_ef_udp(socket: &std::net::UdpSocket) {
+    let is_ipv6 = socket.local_addr().is_ok_and(|addr| addr.is_ipv6());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        set_dscp_ef_fd(socket.as_raw_fd(), is_ipv6);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        set_dscp_ef_socket(socket.as_raw_socket() as usize, is_ipv6);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let _ = (socket, is_ipv6);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn set_dscp_ef_fd(fd: i32, is_ipv6: bool) {
+    unsafe extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const u8, len: u32) -> i32;
+    }
+    const IPPROTO_IP: i32 = 0;
+    const IPPROTO_IPV6: i32 = 41;
+    #[cfg(target_os = "linux")]
+    const IP_TOS: i32 = 1;
+    #[cfg(target_os = "macos")]
+    const IP_TOS: i32 = 3;
+    #[cfg(target_os = "linux")]
+    const IPV6_TCLASS: i32 = 67;
+    #[cfg(target_os = "macos")]
+    const IPV6_TCLASS: i32 = 36;
+    let tos = DSCP_EF;
+    unsafe {
+        if is_ipv6 {
+            let _ = setsockopt(
+                fd,
+                IPPROTO_IPV6,
+                IPV6_TCLASS,
+                (&tos as *const i32).cast(),
+                4,
+            );
+        }
+        let _ = setsockopt(fd, IPPROTO_IP, IP_TOS, (&tos as *const i32).cast(), 4);
+    }
+}
+
+#[cfg(windows)]
+fn set_dscp_ef_socket(socket: usize, is_ipv6: bool) {
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(socket: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
+    }
+    const IPPROTO_IP: i32 = 0;
+    const IP_TOS: i32 = 3;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_TCLASS: i32 = 39;
+    let tos = DSCP_EF;
+    unsafe {
+        if is_ipv6 {
+            let _ = setsockopt(
+                socket,
+                IPPROTO_IPV6,
+                IPV6_TCLASS,
+                (&tos as *const i32).cast(),
+                4,
+            );
+        }
+        let _ = setsockopt(socket, IPPROTO_IP, IP_TOS, (&tos as *const i32).cast(), 4);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dscp_ef_helpers_succeed_on_loopback_udp() {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        set_dscp_ef_udp(&udp);
+        if let Ok(udp6) = std::net::UdpSocket::bind("[::1]:0") {
+            set_dscp_ef_udp(&udp6);
+        }
+    }
+
+    #[tokio::test]
+    async fn dscp_ef_helper_succeeds_on_loopback_tcp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let client = client.unwrap();
+        let (server, _) = server.unwrap();
+        set_dscp_ef_tcp(&client);
+        set_dscp_ef_tcp(&server);
+    }
 }

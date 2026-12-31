@@ -286,6 +286,7 @@ pub enum LinkError {
 const TCP_AFTER: Duration = Duration::from_millis(300);
 const TCP_VOICE_QUEUE: usize = 6;
 const WRITE_WAIT: Duration = Duration::from_secs(15);
+const LOGOUT_ACK_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// One transport handshake, run on its own. A cancelled race is not a result.
 #[derive(Debug)]
@@ -852,8 +853,16 @@ async fn dial(
     addr: SocketAddr,
     fingerprint: [u8; 32],
 ) -> Result<(quinn::Endpoint, quinn::Connection), LinkError> {
-    let mut endpoint =
-        quinn::Endpoint::client(bind_for(addr).parse().unwrap()).map_err(|_| LinkError::Address)?;
+    let bind: SocketAddr = bind_for(addr).parse().map_err(|_| LinkError::Address)?;
+    let socket = std::net::UdpSocket::bind(bind).map_err(|_| LinkError::Address)?;
+    crate::transport::set_dscp_ef_udp(&socket);
+    let mut endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        std::sync::Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|_| LinkError::Address)?;
     endpoint
         .set_default_client_config(client_config(fingerprint).map_err(|_| LinkError::Unreachable)?);
     let connecting = endpoint
@@ -877,6 +886,7 @@ async fn dial_tcp(
     stream
         .set_nodelay(true)
         .map_err(|_| LinkError::Unreachable)?;
+    crate::transport::set_dscp_ef_tcp(&stream);
     crate::transport::limit_unsent(&stream);
     let config = tls_client_config(fingerprint).map_err(|_| LinkError::Unreachable)?;
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
@@ -1554,6 +1564,7 @@ async fn run(
 ) {
     let mut tmp = [0u8; 2048];
     let mut intentional = false;
+    let mut acked = false;
     let mut voice_open = true;
     if !drain(&mut buf, &events, |_| {}) {
         return;
@@ -1576,7 +1587,7 @@ async fn run(
             }
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                if !handle_cmd(&mut send, cmd, &mut intentional).await {
+                if !handle_cmd(&mut send, &mut recv, &mut buf, cmd, &mut intentional, &mut acked).await {
                     break;
                 }
             }
@@ -1614,16 +1625,26 @@ async fn run(
         }
     }
     if intentional {
-        // Dropping the socket is not enough. The server keeps the member until
-        // this close frame arrives, or until the idle timer gives up.
+        // Dropping the socket is not enough when Logout was not ACKed. The
+        // server keeps the member until this close frame arrives, or until
+        // the idle timer gives up.
         conn.close(quinn::VarInt::from_u32(0), b"bye");
-        let _ = tokio::time::timeout(Duration::from_millis(400), endpoint.wait_idle()).await;
+        if !acked {
+            let _ = tokio::time::timeout(Duration::from_millis(400), endpoint.wait_idle()).await;
+        }
     } else {
         let _ = events.send(Event::Disconnected);
     }
 }
 
-async fn handle_cmd(send: &mut quinn::SendStream, cmd: Cmd, intentional: &mut bool) -> bool {
+async fn handle_cmd(
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    buf: &mut Vec<u8>,
+    cmd: Cmd,
+    intentional: &mut bool,
+    acked: &mut bool,
+) -> bool {
     let msg = match cmd {
         Cmd::Chat(text) => ClientMsg::Chat { text },
         Cmd::Mute(muted) => ClientMsg::Mute { muted },
@@ -1632,11 +1653,50 @@ async fn handle_cmd(send: &mut quinn::SendStream, cmd: Cmd, intentional: &mut bo
         Cmd::Leave => ClientMsg::Leave,
         Cmd::Logout => {
             *intentional = true;
-            let _ = write_msg(send, &ClientMsg::Logout).await;
+            let sent = write_msg(send, &ClientMsg::Logout).await.is_ok();
+            let _ = send.finish();
+            if sent {
+                // Wait for ServerMsg::Left or control-stream EOF (bounded) so
+                // CONNECTION_CLOSE cannot race ahead of Logout on slow links.
+                *acked = wait_logout_ack(recv, buf).await;
+            }
             return false;
         }
     };
     write_msg(send, &msg).await.is_ok()
+}
+
+async fn wait_logout_ack(recv: &mut quinn::RecvStream, buf: &mut Vec<u8>) -> bool {
+    let mut tmp = [0u8; 512];
+    tokio::time::timeout(LOGOUT_ACK_TIMEOUT, async {
+        loop {
+            loop {
+                match decode_server_frame(buf) {
+                    Ok(Some((ServerMsg::Left, n))) => {
+                        buf.drain(..n);
+                        return true;
+                    }
+                    Ok(Some((_, n))) => {
+                        buf.drain(..n);
+                    }
+                    Ok(None) => break,
+                    Err(_) => return false,
+                }
+            }
+            match recv.read(&mut tmp).await {
+                Ok(Some(n)) if n > 0 => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.len() > ryme_proto::MAX_FRAME {
+                        return false;
+                    }
+                }
+                Ok(None) => return true,
+                Ok(Some(_)) | Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// `true` when `token` was one of ours. Only the newest outstanding ping
@@ -1879,6 +1939,173 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(left, Event::PeerLeft { user_id: jonas.me });
+    }
+
+    async fn send_host_cmd(addr: SocketAddr, key: &[u8; 32], cmd: &str) -> String {
+        for _ in 0..50 {
+            if let Ok(mut sock) = tokio::net::TcpStream::connect(addr).await {
+                sock.write_all(key).await.unwrap();
+                sock.write_all(cmd.as_bytes()).await.unwrap();
+                sock.write_all(b"\n").await.unwrap();
+                let mut reply = String::new();
+                sock.read_to_string(&mut reply).await.unwrap();
+                return reply.trim().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("host control did not start");
+    }
+
+    #[tokio::test]
+    async fn logout_revokes_grant_without_race_at_high_rtt() {
+        let identity = crate::identity::Identity::generate().unwrap();
+        let door = crate::identity::Door::generate().unwrap();
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_addr = probe.local_addr().unwrap();
+        drop(probe);
+        let host_key = door.host;
+        let fingerprint = identity.fingerprint;
+        let pass = door.pass;
+        let server = Server::bind_identity(
+            "127.0.0.1:0".parse().unwrap(),
+            identity,
+            door,
+            Some(host_addr),
+            None,
+        )
+        .unwrap();
+        let port = server.port();
+        tokio::spawn(async move { server.serve().await });
+
+        let direct_url = invite(port, fingerprint, pass);
+        let mut observer = connect(&direct_url, "Observer", 2, [0; 32]).await.unwrap();
+
+        let relayed = crate::path::relay(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            crate::path::Path {
+                delay: Duration::from_millis(120),
+                jitter: Duration::ZERO,
+                loss: 0.0,
+            },
+        )
+        .await;
+        let relayed_url =
+            crate::identity::invite_url("127.0.0.1", relayed.port(), &fingerprint, &pass);
+        let mara = tokio::time::timeout(
+            Duration::from_secs(6),
+            connect(&relayed_url, "Mara", 1, [0; 32]),
+        )
+        .await
+        .expect("high-RTT connect timed out")
+        .unwrap();
+        assert!(!mara.tcp);
+        let mara_id = mara.me;
+        let mara_resume = mara.resume;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(
+                    observer.events.recv().await,
+                    Some(Event::PeerJoined { user_id, .. }) if user_id == mara_id
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("observer did not see Mara join");
+
+        assert_eq!(send_host_cmd(host_addr, &host_key, "lock").await, "ok");
+
+        let mut mara_events = mara.events;
+        let mara_link = mara.link;
+        drop(mara.voice);
+        mara_link.logout();
+        drop(mara_link);
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = mara_events.recv().await {
+                assert!(
+                    !matches!(event, Event::Left | Event::Disconnected),
+                    "unexpected logout event: {event:?}"
+                );
+            }
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "high-RTT logout did not close client session"
+        );
+
+        match connect(&direct_url, "Mara", 1, mara_resume).await {
+            Err(LinkError::Rejected(reason)) => assert_eq!(reason, "room is locked"),
+            Err(err) => panic!("expected room is locked after logout, got {err:?}"),
+            Ok(_) => panic!("logout left a reconnect grant on a locked server"),
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(
+                    observer.events.recv().await,
+                    Some(Event::PeerLeft { user_id }) if user_id == mara_id
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("observer did not see Mara leave");
+    }
+
+    #[tokio::test]
+    async fn logout_exits_quickly_on_lan() {
+        let (port, fingerprint, pass, _task) = up().await;
+        let url = invite(port, fingerprint, pass);
+        let mut mara = connect(&url, "Mara", 1, [0; 32]).await.unwrap();
+        let jonas = connect(&url, "Jonas", 2, [0; 32]).await.unwrap();
+        let jonas_id = jonas.me;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(
+                    mara.events.recv().await,
+                    Some(Event::PeerJoined { user_id, .. }) if user_id == jonas_id
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("mara did not see jonas join");
+
+        let mut jonas_events = jonas.events;
+        let jonas_link = jonas.link;
+        drop(jonas.voice);
+        let started = Instant::now();
+        jonas_link.logout();
+        drop(jonas_link);
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = jonas_events.recv().await {
+                assert!(
+                    !matches!(event, Event::Left | Event::Disconnected),
+                    "unexpected logout event: {event:?}"
+                );
+            }
+        })
+        .await;
+        let elapsed = started.elapsed();
+        assert!(closed.is_ok(), "LAN logout did not close client session");
+        eprintln!("LAN logout exit: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "expected fast LAN logout (<10ms typical, <50ms CI bound), took {elapsed:?}"
+        );
+
+        let left = tokio::time::timeout(Duration::from_secs(2), mara.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(left, Event::PeerLeft { user_id: jonas_id });
     }
 
     #[tokio::test]

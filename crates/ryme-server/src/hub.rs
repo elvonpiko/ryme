@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use ryme_proto::{voice_ok, ClientMsg, Member, ServerMsg};
+#[cfg(test)]
+use ryme_proto::voice_ok;
+use ryme_proto::{ClientMsg, Member, ServerMsg};
 
 /// How long a verified member can re-enter a locked server after the connection
 /// drops. A kick, a ban, or an explicit logout removes the grant.
@@ -86,6 +88,10 @@ impl Hub {
 
     pub fn room_count(&self) -> usize {
         self.channels.len()
+    }
+
+    pub fn user_count(&self) -> usize {
+        self.users.len()
     }
 
     /// Id, name, and room. The card and the resume secret stay off this list.
@@ -199,6 +205,7 @@ impl Hub {
     }
 
     /// Who else should receive this datagram. Invalid, muted, or idle packets go nowhere.
+    #[cfg(test)]
     pub fn voice_targets(&self, from: u32, packet: &[u8]) -> Vec<u32> {
         if !voice_ok(packet) {
             return Vec::new();
@@ -222,6 +229,38 @@ impl Hub {
             .collect();
         targets.sort_unstable();
         targets
+    }
+
+    /// Snapshot of `(speaker_id, recipient_ids)` for every unmuted user in a
+    /// channel who has at least one non-deafened peer in the same channel.
+    pub(crate) fn voice_route_map(&self) -> HashMap<u32, Vec<u32>> {
+        let mut by_channel: HashMap<&str, Vec<(u32, bool, bool)>> = HashMap::new();
+        for (&id, user) in &self.users {
+            if let Some(channel) = user.channel.as_deref() {
+                by_channel
+                    .entry(channel)
+                    .or_default()
+                    .push((id, user.muted, user.deafened));
+            }
+        }
+        let mut routes = HashMap::new();
+        for members in by_channel.values_mut() {
+            members.sort_unstable_by_key(|(id, _, _)| *id);
+            for &(speaker_id, muted, _) in members.iter() {
+                if muted {
+                    continue;
+                }
+                let targets: Vec<u32> = members
+                    .iter()
+                    .filter(|&&(peer_id, _, deafened)| peer_id != speaker_id && !deafened)
+                    .map(|&(peer_id, _, _)| peer_id)
+                    .collect();
+                if !targets.is_empty() {
+                    routes.insert(speaker_id, targets);
+                }
+            }
+        }
+        routes
     }
 
     pub fn disconnect(&mut self, id: u32) -> Vec<(u32, ServerMsg)> {

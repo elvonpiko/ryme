@@ -1,6 +1,9 @@
 use crate::ProtoError;
 
+/// Voice wire version. Matches [`crate::PROTOCOL_VERSION`]; app/release
+/// version strings are never compared on the wire.
 pub const VOICE_VERSION: u8 = 2;
+const _: () = assert!(VOICE_VERSION as u16 == crate::PROTOCOL_VERSION);
 /// version, speaker, sequence, timestamp, flags.
 pub const VOICE_HEADER: usize = 14;
 pub const MAX_VOICE_PAYLOAD: usize = 1000;

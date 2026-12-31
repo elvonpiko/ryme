@@ -1,9 +1,1 @@
-# Clean extensionless routes for Cloudflare Pages / Netlify.
-# Cloudflare Pages serves matching .html files automatically and 404.html for unknown paths.
-/compare /compare.html 200
-/docs/server /docs/server.html 200
-/docs/raspberry-pi /docs/raspberry-pi.html 200
-/docs/clients /docs/clients.html 200
-/docs/docker /docs/docker.html 200
-/docs/reach /docs/reach.html 200
-/docs/architecture /docs/architecture.html 200
+# Cloudflare Pages serves 404.html for unknown paths.

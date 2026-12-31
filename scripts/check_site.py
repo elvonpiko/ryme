@@ -467,6 +467,35 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print("[FAIL] sitemap.xml has errors (listed below)")
 
+    # Validate _redirects has no Cloudflare Pages .html 200 rewrite loops
+    redirects_path = site_dir / "_redirects"
+    if redirects_path.is_file():
+        redirect_errors = 0
+        for lineno, raw_line in enumerate(
+            redirects_path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) >= 3:
+                src, dst, status = parts[0], parts[1], parts[2]
+                dst_path = dst.split("?", 1)[0].split("#", 1)[0]
+                if (
+                    status == "200"
+                    and not src.endswith(".html")
+                    and dst_path.endswith(".html")
+                ):
+                    msg = (
+                        f"_redirects:{lineno}: rewrite {src!r} -> {dst!r} 200 "
+                        "causes ERR_TOO_MANY_REDIRECTS on Cloudflare Pages"
+                    )
+                    errors.append(msg)
+                    print(f"[FAIL] {msg}")
+                    redirect_errors += 1
+        if redirect_errors == 0:
+            print("[PASS] _redirects (no extensionless -> *.html 200 rewrite loops)")
+
     # Validate invite-hash JS on index.html
     index_html = site_dir / "index.html"
     if index_html.is_file():

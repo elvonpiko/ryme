@@ -49,15 +49,32 @@ pub fn claim(handoff: bool) -> bool {
 }
 
 /// Drop the single-instance lock before starting the replacement process.
+/// Safe to call repeatedly or concurrently from exit and watchdog paths.
 pub fn release() {
     #[cfg(windows)]
-    if let Some(handle) = LOCK.lock().unwrap().take() {
+    if let Some(handle) = LOCK.lock().unwrap_or_else(|e| e.into_inner()).take() {
         unsafe { CloseHandle(handle as *mut std::ffi::c_void) };
     }
     #[cfg(unix)]
     {
-        *LISTENER.lock().unwrap() = None;
-        *SOCKET.lock().unwrap() = None;
+        STOP_LISTENER.store(true, std::sync::atomic::Ordering::Release);
+        {
+            let (lock, cv) = listener_wake();
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cv.notify_all();
+        }
+        *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(handle) = LISTENER_THREAD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -171,26 +188,78 @@ extern "system" {
 
 #[cfg(unix)]
 static LISTENER: Mutex<Option<std::os::unix::net::UnixListener>> = Mutex::new(None);
+#[cfg(unix)]
+static LISTENER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+#[cfg(unix)]
+static STOP_LISTENER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(unix)]
+static LISTENER_WAKE: std::sync::OnceLock<(Mutex<bool>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
 
 #[cfg(unix)]
-fn unix_primary(handoff: bool) -> bool {
-    let path = socket_path();
-    if poke(&path) {
-        let _ = handoff;
-        return false;
+fn listener_wake() -> &'static (Mutex<bool>, std::sync::Condvar) {
+    LISTENER_WAKE.get_or_init(|| (Mutex::new(false), std::sync::Condvar::new()))
+}
+
+/// RAII guard for a claimed Unix domain socket path. Dropping it closes the
+/// listener and unlinks the socket file so no stale socket is left behind.
+#[cfg(unix)]
+pub struct SocketGuard {
+    path: std::path::PathBuf,
+    listener: Option<std::os::unix::net::UnixListener>,
+}
+
+#[cfg(unix)]
+impl SocketGuard {
+    #[cfg(test)]
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    #[allow(dead_code)]
+    pub fn listener(&self) -> Option<&std::os::unix::net::UnixListener> {
+        self.listener.as_ref()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        self.listener = None;
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Claim an arbitrary Unix socket path for single-instance ownership. Returns
+/// `None` if a live listener already accepts connections at `path` or binding
+/// fails.
+#[cfg(unix)]
+pub fn claim_path(path: &std::path::Path) -> Option<SocketGuard> {
+    if poke(path) {
+        return None;
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::remove_file(&path);
-    match std::os::unix::net::UnixListener::bind(&path) {
-        Ok(listener) => {
-            *LISTENER.lock().unwrap() = Some(listener);
-            *SOCKET.lock().unwrap() = Some(SocketPath(path));
-            true
-        }
-        Err(_) => false,
-    }
+    let _ = std::fs::remove_file(path);
+    let listener = std::os::unix::net::UnixListener::bind(path).ok()?;
+    Some(SocketGuard {
+        path: path.to_path_buf(),
+        listener: Some(listener),
+    })
+}
+
+#[cfg(unix)]
+fn unix_primary(handoff: bool) -> bool {
+    let path = socket_path();
+    let _ = handoff;
+    let Some(mut guard) = claim_path(&path) else {
+        return false;
+    };
+    let listener = guard.listener.take();
+    *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = listener;
+    *SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
+    true
 }
 
 #[cfg(unix)]
@@ -202,17 +271,44 @@ fn poke(path: &std::path::Path) -> bool {
 fn spawn_listener() {
     let listener = LISTENER
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|listener| listener.try_clone().ok());
     let Some(listener) = listener else {
         return;
     };
-    std::thread::spawn(move || {
-        for _conn in listener.incoming().flatten() {
-            show_now();
-        }
-    });
+    let _ = listener.set_nonblocking(true);
+    STOP_LISTENER.store(false, std::sync::atomic::Ordering::Release);
+    {
+        let (lock, _) = listener_wake();
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+    let handle = std::thread::Builder::new()
+        .name("ryme-single".into())
+        .spawn(move || loop {
+            if STOP_LISTENER.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            match listener.accept() {
+                Ok(_) => {
+                    if STOP_LISTENER.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    show_now();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    let (lock, cv) = listener_wake();
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !*guard {
+                        let _ = cv.wait_timeout(guard, std::time::Duration::from_millis(50));
+                    }
+                }
+                Err(_) => break,
+            }
+        });
+    if let Ok(handle) = handle {
+        *LISTENER_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
 }
 
 #[cfg(unix)]
@@ -227,14 +323,25 @@ fn socket_path() -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
-static SOCKET: Mutex<Option<SocketPath>> = Mutex::new(None);
+static SOCKET: Mutex<Option<SocketGuard>> = Mutex::new(None);
 
-#[cfg(unix)]
-struct SocketPath(std::path::PathBuf);
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
 
-#[cfg(unix)]
-impl Drop for SocketPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+    #[test]
+    fn claim_path_is_exclusive_and_unlinks_on_drop() {
+        let dir = std::env::temp_dir().join(format!("ryme-single-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("test.sock");
+        {
+            let guard = claim_path(&sock).expect("first claim should succeed");
+            assert!(guard.path().exists());
+            assert!(claim_path(&sock).is_none());
+        }
+        assert!(!sock.exists(), "socket file should be removed on drop");
+        release();
+        release();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

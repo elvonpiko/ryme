@@ -294,7 +294,16 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_DIR.with(|slot| slot.borrow().clone()) {
+        return Some(path);
+    }
     let mut base = data_home()?;
     base.push("ryme");
     Some(base)
@@ -346,12 +355,21 @@ pub struct AudioPref {
     pub output: String,
     pub key: char,
     pub speakerphone: bool,
+    pub aec: bool,
+    /// 0 = Off, 1 = Balanced (default), 2 = Strong.
+    pub denoise_mode: u8,
+    pub low_latency: bool,
+    pub minimize_to_tray: bool,
 }
 
 pub fn load_audio() -> AudioPref {
     let text = dir()
         .and_then(|dir| fs::read_to_string(dir.join("audio")).ok())
         .unwrap_or_default();
+    parse_audio(&text)
+}
+
+fn parse_audio(text: &str) -> AudioPref {
     let mut lines = text.lines();
     let input = device_name(lines.next().unwrap_or("default"));
     let output = device_name(lines.next().unwrap_or("default"));
@@ -362,29 +380,49 @@ pub fn load_audio() -> AudioPref {
         .map(|ch| ch.to_ascii_uppercase())
         .unwrap_or('V');
     let speakerphone = lines.next().is_some_and(|line| line == "1");
+    let aec = lines.next().map(|line| line != "0").unwrap_or(true);
+    let denoise_mode = match lines.next() {
+        Some("0") => 0,
+        Some("2") => 2,
+        _ => 1,
+    };
+    let low_latency = lines.next().is_some_and(|line| line == "1");
+    let minimize_to_tray = lines.next().map(|line| line != "0").unwrap_or(true);
     AudioPref {
         input,
         output,
         key,
         speakerphone,
+        aec,
+        denoise_mode,
+        low_latency,
+        minimize_to_tray,
     }
+}
+
+fn format_audio(pref: &AudioPref) -> String {
+    let key = if pref.key.is_ascii_alphabetic() {
+        pref.key.to_ascii_uppercase()
+    } else {
+        'V'
+    };
+    let mode = pref.denoise_mode.min(2);
+    format!(
+        "{}\n{}\n{key}\n{}\n{}\n{mode}\n{}\n{}\n",
+        device_name(&pref.input),
+        device_name(&pref.output),
+        if pref.speakerphone { "1" } else { "0" },
+        if pref.aec { "1" } else { "0" },
+        if pref.low_latency { "1" } else { "0" },
+        if pref.minimize_to_tray { "1" } else { "0" },
+    )
 }
 
 pub fn store_audio(pref: &AudioPref) {
     let Some(path) = dir().map(|dir| dir.join("audio")) else {
         return;
     };
-    let key = if pref.key.is_ascii_alphabetic() {
-        pref.key.to_ascii_uppercase()
-    } else {
-        'V'
-    };
-    let body = format!(
-        "{}\n{}\n{key}\n{}\n",
-        device_name(&pref.input),
-        device_name(&pref.output),
-        if pref.speakerphone { "1" } else { "0" }
-    );
+    let body = format_audio(pref);
     let _ = write_private(&path, body.as_bytes());
 }
 
@@ -502,8 +540,35 @@ mod tests {
         assert_eq!(saved.channel, "Ranked");
     }
 
+    struct TempDataDir(std::path::PathBuf);
+
+    impl TempDataDir {
+        fn enter() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pid = std::process::id();
+            let path = std::env::temp_dir().join(format!("ryme-local-test-{pid}-{id}"));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp local test dir");
+            super::TEST_DIR.with(|slot| {
+                *slot.borrow_mut() = Some(path.clone());
+            });
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDataDir {
+        fn drop(&mut self) {
+            super::TEST_DIR.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn a_server_card_is_not_the_global_card_and_changes_with_the_server() {
+        let guard = TempDataDir::enter();
         let home = [1u8; 32];
         let other = [2u8; 32];
         let first = super::card_for(&home);
@@ -513,6 +578,37 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(first, super::card_for(&home));
         assert_ne!(first, super::card());
+        assert!(guard.0.join("card").exists());
+    }
+
+    #[test]
+    fn an_older_audio_pref_uses_new_defaults_and_roundtrips() {
+        let legacy = super::parse_audio("mic0\nspk0\nb\n1\n");
+        assert_eq!(legacy.input, "mic0");
+        assert_eq!(legacy.output, "spk0");
+        assert_eq!(legacy.key, 'B');
+        assert!(legacy.speakerphone);
+        assert!(legacy.aec);
+        assert_eq!(legacy.denoise_mode, 1);
+        assert!(!legacy.low_latency);
+        assert!(legacy.minimize_to_tray);
+
+        let custom = super::AudioPref {
+            input: "mic1".into(),
+            output: "spk1".into(),
+            key: 'g',
+            speakerphone: false,
+            aec: false,
+            denoise_mode: 2,
+            low_latency: true,
+            minimize_to_tray: false,
+        };
+        let parsed = super::parse_audio(&super::format_audio(&custom));
+        assert_eq!(parsed.key, 'G');
+        assert!(!parsed.aec);
+        assert_eq!(parsed.denoise_mode, 2);
+        assert!(parsed.low_latency);
+        assert!(!parsed.minimize_to_tray);
     }
 
     #[test]

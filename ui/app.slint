@@ -466,7 +466,12 @@ export component MainWindow inherits Window {
     callback forget-server();
     callback set-ptt(bool);
     callback set-denoise(bool);
+    callback set-denoise-mode(int);
+    callback set-aec(bool);
+    callback set-low-latency(bool);
+    callback set-minimize-to-tray(bool);
     callback set-speakerphone(bool);
+    callback quit-app();
     callback v-key(bool);
     callback tune(float);
     callback hush(bool);
@@ -495,7 +500,10 @@ export component MainWindow inherits Window {
     in-out property <bool> ping-hot: false;
     in-out property <string> ping-text: "";
     in-out property <string> health-line: "0 concealed · 0 late · 0 mic drops";
+    in-out property <string> transport-badge: "";
+    in-out property <string> telemetry-line: "";
     in-out property <string> toast: "";
+    in-out property <string> toast-text: "";
     in-out property <bool> toast-danger: true;
     in-out property <bool> confirming: false;
     in-out property <bool> confirm-danger: true;
@@ -514,6 +522,19 @@ export component MainWindow inherits Window {
     in-out property <bool> denoise: true;
     changed denoise => {
         root.set-denoise(root.denoise);
+    }
+    in-out property <int> denoise-mode: 1; // 0 Off, 1 Balanced, 2 Strong
+    in-out property <bool> aec-on: true;
+    changed aec-on => {
+        root.set-aec(root.aec-on);
+    }
+    in-out property <bool> low-latency: false;
+    changed low-latency => {
+        root.set-low-latency(root.low-latency);
+    }
+    in-out property <bool> minimize-to-tray: true;
+    changed minimize-to-tray => {
+        root.set-minimize-to-tray(root.minimize-to-tray);
     }
     in-out property <bool> speakerphone: false;
     changed speakerphone => {
@@ -563,6 +584,10 @@ export component MainWindow inherits Window {
         width: 0px;
         height: 0px;
         key-pressed(event) => {
+            if ((event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt && event.text.to-lowercase() == "q") {
+                root.quit-app();
+                return accept;
+            }
             if (event.text == Key.Escape) {
                 if (root.confirming) {
                     root.confirm-no();
@@ -622,7 +647,22 @@ export component MainWindow inherits Window {
     // A full-card page paints its own ground, so each page draws these itself.
     Stars { }
 
+    shortcut-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if ((event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt && event.text.to-lowercase() == "q") {
+                root.quit-app();
+                return accept;
+            }
+            reject
+        }
+
     VerticalLayout {
+        width: 100%;
+        height: 100%;
         Rectangle {
             height: 52px;
             WindowMoveArea {}
@@ -761,17 +801,55 @@ export component MainWindow inherits Window {
 
         HorizontalLayout {
             padding-left: 22px;
+            padding-right: 22px;
+            spacing: 6px;
             height: 18px;
+            alignment: space-between;
             Text {
+                horizontal-stretch: 1;
                 text: (root.reconnecting ? "Reconnecting."
                     : root.joined < 0 ? root.mic-line
                     : root.channels[root.joined].members.length == 0 ? root.mic-line + " · Empty"
-                    : root.mic-line + " · " + root.channels[root.joined].members.length + " in channel") + (root.tcp && !root.reconnecting ? " · TCP" : "");
+                    : root.mic-line + " · " + root.channels[root.joined].members.length + " in channel");
                 color: Theme.muted;
                 font-family: Theme.sans;
                 font-size: 13px;
                 vertical-alignment: center;
                 overflow: elide;
+            }
+            if root.inside && !root.reconnecting && (root.telemetry-line != "" || root.transport-badge != "") : HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 6px;
+                alignment: end;
+                if root.joined >= 0 && root.telemetry-line != "" : Text {
+                    text: root.telemetry-line;
+                    color: Theme.muted;
+                    font-family: Theme.sans;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+                if root.transport-badge != "" : VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 16px;
+                        border-radius: 5px;
+                        background: Theme.elevated;
+                        border-width: 1px;
+                        border-color: root.transport-badge == "QUIC" ? Theme.signal.with-alpha(0.45) : Theme.frame;
+                        HorizontalLayout {
+                            padding-left: 5px;
+                            padding-right: 5px;
+                            Text {
+                                text: root.transport-badge;
+                                color: root.transport-badge == "QUIC" ? Theme.signal : Theme.muted;
+                                font-family: Theme.sans;
+                                font-size: 9px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1401,6 +1479,114 @@ export component MainWindow inherits Window {
                             height: 36px;
                             HorizontalLayout {
                                 alignment: space-between;
+                                Text { text: "Noise suppression"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 24px;
+                                        border-radius: 12px;
+                                        background: Theme.surface;
+                                        border-width: 1px;
+                                        border-color: Theme.frame;
+                                        HorizontalLayout {
+                                            padding: 2px;
+                                            spacing: 2px;
+                                            Rectangle {
+                                                width: 34px;
+                                                height: 20px;
+                                                border-radius: 10px;
+                                                background: root.denoise-mode == 0 ? Theme.signal : transparent;
+                                                animate background { duration: 120ms; }
+                                                Text {
+                                                    width: 100%; height: 100%;
+                                                    text: "Off";
+                                                    color: root.denoise-mode == 0 ? Theme.bg : Theme.muted;
+                                                    font-family: Theme.sans;
+                                                    font-size: 10px;
+                                                    font-weight: 500;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                                TouchArea { clicked => { root.denoise-mode = 0; root.set-denoise-mode(0); } }
+                                            }
+                                            Rectangle {
+                                                width: 56px;
+                                                height: 20px;
+                                                border-radius: 10px;
+                                                background: root.denoise-mode == 1 ? Theme.signal : transparent;
+                                                animate background { duration: 120ms; }
+                                                Text {
+                                                    width: 100%; height: 100%;
+                                                    text: "Balanced";
+                                                    color: root.denoise-mode == 1 ? Theme.bg : Theme.muted;
+                                                    font-family: Theme.sans;
+                                                    font-size: 10px;
+                                                    font-weight: 500;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                                TouchArea { clicked => { root.denoise-mode = 1; root.set-denoise-mode(1); } }
+                                            }
+                                            Rectangle {
+                                                width: 44px;
+                                                height: 20px;
+                                                border-radius: 10px;
+                                                background: root.denoise-mode == 2 ? Theme.signal : transparent;
+                                                animate background { duration: 120ms; }
+                                                Text {
+                                                    width: 100%; height: 100%;
+                                                    text: "Strong";
+                                                    color: root.denoise-mode == 2 ? Theme.bg : Theme.muted;
+                                                    font-family: Theme.sans;
+                                                    font-size: 10px;
+                                                    font-weight: 500;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                                TouchArea { clicked => { root.denoise-mode = 2; root.set-denoise-mode(2); } }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: 36px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: "Echo cancellation"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch { on <=> root.aec-on; }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: 36px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: "Ultra-low latency (10 ms)"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch { on <=> root.low-latency; }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: 36px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: "Minimize to tray on close"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch { on <=> root.minimize-to-tray; }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: 36px;
+                            HorizontalLayout {
+                                alignment: space-between;
                                 Text { text: "Speakerphone"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
                                 VerticalLayout {
                                     alignment: center;
@@ -1445,21 +1631,45 @@ export component MainWindow inherits Window {
                     Rectangle {
                         height: 28px;
                         HorizontalLayout {
-                            alignment: start;
-                            Text {
-                                text: "Forget this server";
-                                color: forget-server.has-hover ? Theme.danger : Theme.muted;
-                                font-family: Theme.sans;
-                                font-size: 13px;
-                                vertical-alignment: center;
+                            alignment: space-between;
+                            Rectangle {
+                                width: forget-label.preferred-width;
+                                height: 28px;
+                                forget-label := Text {
+                                    height: 100%;
+                                    text: "Forget this server";
+                                    color: forget-server.has-hover ? Theme.danger : Theme.muted;
+                                    font-family: Theme.sans;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                }
+                                forget-server := TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    accessible-role: button;
+                                    accessible-label: "Forget this server";
+                                    clicked => { root.forget-server(); }
+                                }
                             }
-                        }
-                        forget-server := TouchArea {
-                            width: 100%;
-                            height: 100%;
-                            accessible-role: button;
-                            accessible-label: "Forget this server";
-                            clicked => { root.forget-server(); }
+                            Rectangle {
+                                width: quit-label.preferred-width;
+                                height: 28px;
+                                quit-label := Text {
+                                    height: 100%;
+                                    text: "Quit Ryme";
+                                    color: quit-row.has-hover ? Theme.danger : Theme.muted;
+                                    font-family: Theme.sans;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                }
+                                quit-row := TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    accessible-role: button;
+                                    accessible-label: "Quit Ryme";
+                                    clicked => { root.quit-app(); }
+                                }
+                            }
                         }
                     }
                 }
@@ -1587,6 +1797,7 @@ export component MainWindow inherits Window {
             }
         }
     }
+    }
 
     // The sentence is measured on the card, at the width it will actually use.
     // Measuring it from the chip fails: the chip grows from an 8px dot and clips,
@@ -1595,7 +1806,7 @@ export component MainWindow inherits Window {
         x: 22px;
         y: 0px;
         width: parent.width - 68px;
-        text: root.toast;
+        text: root.toast != "" ? root.toast : root.toast-text;
         wrap: word-wrap;
         color: transparent;
         font-family: Theme.sans;
@@ -1605,7 +1816,9 @@ export component MainWindow inherits Window {
     // grows into the line, on the same 240ms ease-out as a page slide.
     toast-bubble := Rectangle {
         property <length> text-w: root.width - 68px;
-        property <bool> open: root.toast != "";
+        property <string> active-toast: root.toast != "" ? root.toast : root.toast-text;
+        property <bool> is-danger: root.toast != "" && root.toast-danger;
+        property <bool> open: self.active-toast != "";
         x: 22px;
         y: parent.height - self.height - 64px;
         width: open ? text-w + 24px : 8px;
@@ -1614,16 +1827,16 @@ export component MainWindow inherits Window {
         opacity: open ? 1 : 0;
         background: Theme.elevated;
         border-width: 1px;
-        border-color: root.toast-danger ? Theme.danger : Theme.frame;
+        border-color: self.is-danger ? Theme.danger : Theme.frame;
         animate y, width, height, border-radius, opacity { duration: 240ms; easing: ease-out; }
 
         copy := Text {
             x: 12px;
             y: 10px;
             width: parent.text-w;
-            text: root.toast;
+            text: parent.active-toast;
             wrap: word-wrap;
-            color: root.toast-danger ? Theme.danger : Theme.ink;
+            color: parent.is-danger ? Theme.danger : Theme.ink;
             font-family: Theme.sans;
             font-size: 13px;
         }

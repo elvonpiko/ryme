@@ -4,7 +4,8 @@
 //! invisible on i3. When an XEmbed tray manager is present, dock there.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use x11rb::connection::Connection;
@@ -24,27 +25,91 @@ const SYSTEM_TRAY_REQUEST_DOCK: u32 = 0;
 const XEMBED_MAPPED: u32 = 1;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+static STOP_FLAG: AtomicBool = AtomicBool::new(false);
+static WAKE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+fn wake() -> &'static (Mutex<bool>, Condvar) {
+    WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+fn wait_stop(dur: Duration) -> bool {
+    let (lock, cv) = wake();
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard || STOP_FLAG.load(Ordering::Acquire) {
+        return true;
+    }
+    let (guard, _) = cv
+        .wait_timeout_while(guard, dur, |stop| !*stop)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard || STOP_FLAG.load(Ordering::Acquire)
+}
 
 pub fn available() -> bool {
     tray_manager().is_some()
 }
 
 pub fn install() -> Result<(), String> {
-    if STARTED.swap(true, Ordering::Relaxed) {
+    if STARTED.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
+    STOP_FLAG.store(false, Ordering::Release);
+    {
+        let (lock, _) = wake();
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("ryme-tray".into())
         .spawn(move || {
             if let Err(err) = run(ready_tx) {
-                eprintln!("ryme: tray icon failed ({err})");
+                if !STOP_FLAG.load(Ordering::Acquire) {
+                    eprintln!("ryme: tray icon failed ({err})");
+                }
             }
+            STARTED.store(false, Ordering::Release);
         })
-        .map_err(|err| err.to_string())?;
-    ready_rx
-        .recv_timeout(Duration::from_secs(2))
-        .map_err(|_| "tray did not start".to_string())?
+        .map_err(|err| {
+            STARTED.store(false, Ordering::Release);
+            err.to_string()
+        })?;
+    match ready_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(Ok(())) => {
+            *THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            Ok(())
+        }
+        Ok(Err(err)) => {
+            request_stop();
+            let _ = handle.join();
+            STARTED.store(false, Ordering::Release);
+            Err(err)
+        }
+        Err(_) => {
+            request_stop();
+            let _ = handle.join();
+            STARTED.store(false, Ordering::Release);
+            Err("tray did not start".to_string())
+        }
+    }
+}
+
+/// Signal the X11 tray loop to exit promptly without joining it.
+pub fn request_stop() {
+    STOP_FLAG.store(true, Ordering::Release);
+    let (lock, cv) = wake();
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    cv.notify_all();
+}
+
+/// Stop and join the X11 tray thread, resetting `STARTED`.
+pub fn stop() {
+    request_stop();
+    if let Some(handle) = THREAD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if handle.thread().id() != thread::current().id() {
+            let _ = handle.join();
+        }
+    }
+    STARTED.store(false, Ordering::Release);
 }
 
 fn run(ready: std::sync::mpsc::Sender<Result<(), String>>) -> Result<(), String> {
@@ -138,7 +203,9 @@ fn dock() -> Result<Tray, String> {
             docked = true;
             break;
         }
-        thread::sleep(Duration::from_millis(20));
+        if wait_stop(Duration::from_millis(20)) {
+            return Err("tray stopped".into());
+        }
     }
     if !docked {
         return Err("tray manager did not dock the icon".into());
@@ -171,50 +238,65 @@ fn dock() -> Result<Tray, String> {
 }
 
 fn event_loop(mut tray: Tray) -> Result<(), String> {
-    loop {
-        let event = tray.conn.wait_for_event().map_err(|err| err.to_string())?;
-        match event {
-            Event::Expose(expose) if expose.window == tray.icon => {
-                paint(
-                    &tray.conn,
-                    tray.icon,
-                    tray.gc,
-                    tray.size,
-                    tray.depth,
-                    &tray.pixels,
-                )?;
+    while !STOP_FLAG.load(Ordering::Acquire) {
+        loop {
+            match tray.conn.poll_for_event() {
+                Ok(Some(event)) => handle_event(&mut tray, event)?,
+                Ok(None) => break,
+                Err(err) => return Err(err.to_string()),
             }
-            Event::ButtonPress(press) if press.event == tray.icon => {
-                on_icon_click(&mut tray, press)?;
-            }
-            Event::ButtonPress(press) if tray.menu == Some(press.event) => {
-                on_menu_click(&mut tray, press)?;
-            }
-            Event::Expose(expose) if tray.menu == Some(expose.window) => {
-                if let Some(menu) = tray.menu {
-                    paint_menu(&tray.conn, menu)?;
-                }
-            }
-            Event::ConfigureNotify(configure) if configure.window == tray.icon => {
-                let size = configure.width.min(configure.height).clamp(16, 24);
-                if size != tray.size {
-                    tray.size = size;
-                    tray.pixels = icon_pixels(size, tray.depth)?;
-                }
-                paint(
-                    &tray.conn,
-                    tray.icon,
-                    tray.gc,
-                    tray.size,
-                    tray.depth,
-                    &tray.pixels,
-                )?;
-            }
-            Event::ClientMessage(_) | Event::DestroyNotify(_) | Event::ReparentNotify(_) => {}
-            _ => {}
         }
         tray.conn.flush().map_err(|err| err.to_string())?;
+        if wait_stop(Duration::from_millis(25)) {
+            break;
+        }
     }
+    let _ = close_menu(&mut tray);
+    Ok(())
+}
+
+fn handle_event(tray: &mut Tray, event: Event) -> Result<(), String> {
+    match event {
+        Event::Expose(expose) if expose.window == tray.icon => {
+            paint(
+                &tray.conn,
+                tray.icon,
+                tray.gc,
+                tray.size,
+                tray.depth,
+                &tray.pixels,
+            )?;
+        }
+        Event::ButtonPress(press) if press.event == tray.icon => {
+            on_icon_click(tray, press)?;
+        }
+        Event::ButtonPress(press) if tray.menu == Some(press.event) => {
+            on_menu_click(tray, press)?;
+        }
+        Event::Expose(expose) if tray.menu == Some(expose.window) => {
+            if let Some(menu) = tray.menu {
+                paint_menu(&tray.conn, menu)?;
+            }
+        }
+        Event::ConfigureNotify(configure) if configure.window == tray.icon => {
+            let size = configure.width.min(configure.height).clamp(16, 24);
+            if size != tray.size {
+                tray.size = size;
+                tray.pixels = icon_pixels(size, tray.depth)?;
+            }
+            paint(
+                &tray.conn,
+                tray.icon,
+                tray.gc,
+                tray.size,
+                tray.depth,
+                &tray.pixels,
+            )?;
+        }
+        Event::ClientMessage(_) | Event::DestroyNotify(_) | Event::ReparentNotify(_) => {}
+        _ => {}
+    }
+    Ok(())
 }
 
 fn on_icon_click(tray: &mut Tray, press: ButtonPressEvent) -> Result<(), String> {

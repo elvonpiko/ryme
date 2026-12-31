@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -15,20 +15,104 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use ryme_server::VoicePipe;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::dsp::{peak, rms, Rate, FRAME, RATE};
-use crate::mic::{How, Mic};
+use crate::dsp::{default_aec, peak, rms, Rate, FRAME, RATE};
+use crate::mic::{DenoiseMode, FrameSize, How, Mic};
 pub use crate::playout::Mix;
-use crate::playout::Speakers;
+use crate::playout::{PlayoutStats, Speakers};
 
 const RING: usize = 16_384;
+const RENDER_RING: usize = 32;
+const RENDER_MAX_LAG_FRAMES: usize = 4;
+const RENDER_KEEP_FRAMES: usize = 2;
+
+type Wake = Arc<(Mutex<bool>, Condvar)>;
+
+fn new_wake() -> Wake {
+    Arc::new((Mutex::new(false), Condvar::new()))
+}
+
+fn signal_wake(wake: &Wake) {
+    let mut flag = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+    *flag = true;
+    wake.1.notify_all();
+}
+
+fn wait_wake(wake: &Wake, dur: Duration) {
+    let guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard {
+        return;
+    }
+    let _ = wake.1.wait_timeout_while(guard, dur, |stopped| !*stopped);
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AudioTelemetry {
+    pub jitter_ms: f32,
+    pub loss_pct: f32,
+    pub concealed: u64,
+    pub late: u64,
+    pub target_ms: f32,
+}
+
+#[derive(Default)]
+struct TelemetryAtomics {
+    jitter_bits: AtomicU32,
+    loss_bits: AtomicU32,
+    target_bits: AtomicU32,
+    concealed: AtomicU64,
+    late: AtomicU64,
+}
+
+impl TelemetryAtomics {
+    fn store(&self, stats: PlayoutStats) {
+        self.jitter_bits
+            .store(stats.jitter_ms.to_bits(), Ordering::Relaxed);
+        self.loss_bits
+            .store(stats.loss_pct.to_bits(), Ordering::Relaxed);
+        self.target_bits
+            .store(stats.target_ms.to_bits(), Ordering::Relaxed);
+        self.concealed.store(stats.concealed, Ordering::Relaxed);
+        self.late.store(stats.late, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> AudioTelemetry {
+        AudioTelemetry {
+            jitter_ms: f32::from_bits(self.jitter_bits.load(Ordering::Relaxed)),
+            loss_pct: f32::from_bits(self.loss_bits.load(Ordering::Relaxed)),
+            concealed: self.concealed.load(Ordering::Relaxed),
+            late: self.late.load(Ordering::Relaxed),
+            target_ms: f32::from_bits(self.target_bits.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+fn denoise_mode_from_u8(value: u8) -> DenoiseMode {
+    match value {
+        0 => DenoiseMode::Off,
+        2 => DenoiseMode::Strong,
+        _ => DenoiseMode::Balanced,
+    }
+}
+
+fn denoise_mode_to_u8(mode: DenoiseMode) -> u8 {
+    match mode {
+        DenoiseMode::Off => 0,
+        DenoiseMode::Balanced => 1,
+        DenoiseMode::Strong => 2,
+    }
+}
 
 pub struct Ear {
     stop: Arc<AtomicBool>,
+    wake: Wake,
     muted: Arc<AtomicBool>,
     deaf: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     ptt: Arc<AtomicBool>,
     denoise: Arc<AtomicBool>,
+    denoise_mode: Arc<AtomicU8>,
+    aec: Arc<AtomicBool>,
+    low_latency: Arc<AtomicBool>,
     speakerphone: Arc<AtomicBool>,
     vkey: Arc<AtomicBool>,
     levels: Arc<Mutex<HashMap<u32, Mix>>>,
@@ -42,6 +126,7 @@ pub struct Ear {
     fail_out: Arc<AtomicBool>,
     peak: Arc<AtomicU32>,
     tone_left: Arc<AtomicU32>,
+    telemetry: Arc<TelemetryAtomics>,
     me: Arc<AtomicU32>,
     pub mic: bool,
     pub speakers: bool,
@@ -52,6 +137,7 @@ pub struct Ear {
 /// so a person can see the meter and hear a tone before they invite anyone.
 pub struct Preview {
     stop: Arc<AtomicBool>,
+    wake: Wake,
     input: Arc<Mutex<String>>,
     output: Arc<Mutex<String>>,
     reset_in: Arc<AtomicBool>,
@@ -83,8 +169,35 @@ impl Ear {
         self.ptt.store(ptt, Ordering::Relaxed);
     }
 
+    #[allow(dead_code)]
     pub fn set_denoise(&self, on: bool) {
         self.denoise.store(on, Ordering::Relaxed);
+        if on {
+            if self.denoise_mode.load(Ordering::Relaxed) == 0 {
+                self.denoise_mode.store(1, Ordering::Relaxed);
+            }
+        } else {
+            self.denoise_mode.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_denoise_mode(&self, mode: DenoiseMode) {
+        self.denoise_mode
+            .store(denoise_mode_to_u8(mode), Ordering::Relaxed);
+        self.denoise
+            .store(mode != DenoiseMode::Off, Ordering::Relaxed);
+    }
+
+    pub fn set_aec(&self, on: bool) {
+        self.aec.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_low_latency(&self, on: bool) {
+        self.low_latency.store(on, Ordering::Relaxed);
+    }
+
+    pub fn telemetry(&self) -> AudioTelemetry {
+        self.telemetry.load()
     }
 
     /// Speakerphone ducks the mic while local playback is loud. A headset leaves this off.
@@ -151,6 +264,7 @@ impl Ear {
 impl Preview {
     pub fn start(input: &str, output: &str) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = new_wake();
         let input = Arc::new(Mutex::new(device_label(input)));
         let output = Arc::new(Mutex::new(device_label(output)));
         let reset_in = Arc::new(AtomicBool::new(false));
@@ -163,6 +277,7 @@ impl Preview {
         let tone_left = Arc::new(AtomicU32::new(0));
         let thread = thread::spawn({
             let stop = stop.clone();
+            let wake = wake.clone();
             let input = input.clone();
             let output = output.clone();
             let reset_in = reset_in.clone();
@@ -176,6 +291,7 @@ impl Preview {
             move || {
                 preview_loop(
                     stop,
+                    wake,
                     input,
                     output,
                     reset_in,
@@ -191,6 +307,7 @@ impl Preview {
         });
         Self {
             stop,
+            wake,
             input,
             output,
             reset_in,
@@ -243,6 +360,7 @@ impl Preview {
 impl Drop for Preview {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        signal_wake(&self.wake);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -252,6 +370,7 @@ impl Drop for Preview {
 impl Drop for Ear {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        signal_wake(&self.wake);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -283,11 +402,15 @@ pub fn open(
     output: &str,
 ) -> Ear {
     let stop = Arc::new(AtomicBool::new(false));
+    let wake = new_wake();
     let muted = Arc::new(AtomicBool::new(gate.muted));
     let deaf = Arc::new(AtomicBool::new(gate.deaf));
     let live = Arc::new(AtomicBool::new(false));
     let ptt = Arc::new(AtomicBool::new(gate.ptt));
     let denoise = Arc::new(AtomicBool::new(gate.denoise));
+    let denoise_mode = Arc::new(AtomicU8::new(if gate.denoise { 1 } else { 0 }));
+    let aec = Arc::new(AtomicBool::new(true));
+    let low_latency = Arc::new(AtomicBool::new(false));
     let speakerphone = Arc::new(AtomicBool::new(gate.speakerphone));
     let vkey = Arc::new(AtomicBool::new(false));
     let levels = Arc::new(Mutex::new(HashMap::new()));
@@ -301,15 +424,20 @@ pub fn open(
     let fail_out = Arc::new(AtomicBool::new(false));
     let peak = Arc::new(AtomicU32::new(0));
     let tone_left = Arc::new(AtomicU32::new(0));
+    let telemetry = Arc::new(TelemetryAtomics::default());
     let me_id = Arc::new(AtomicU32::new(me));
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let thread = thread::spawn({
         let stop = stop.clone();
+        let wake = wake.clone();
         let muted = muted.clone();
         let deaf = deaf.clone();
         let live = live.clone();
         let ptt = ptt.clone();
         let denoise = denoise.clone();
+        let denoise_mode = denoise_mode.clone();
+        let aec = aec.clone();
+        let low_latency = low_latency.clone();
         let speakerphone = speakerphone.clone();
         let vkey = vkey.clone();
         let levels = levels.clone();
@@ -323,6 +451,7 @@ pub fn open(
         let fail_out = fail_out.clone();
         let peak = peak.clone();
         let tone_left = tone_left.clone();
+        let telemetry = telemetry.clone();
         let me_id = me_id.clone();
         move || {
             run(
@@ -330,11 +459,15 @@ pub fn open(
                 me_id,
                 speaking,
                 stop,
+                wake,
                 muted,
                 deaf,
                 live,
                 ptt,
                 denoise,
+                denoise_mode,
+                aec,
+                low_latency,
                 speakerphone,
                 vkey,
                 levels,
@@ -348,6 +481,7 @@ pub fn open(
                 fail_out,
                 peak,
                 tone_left,
+                telemetry,
                 ready_tx,
             )
         }
@@ -360,11 +494,15 @@ pub fn open(
         });
     Ear {
         stop,
+        wake,
         muted,
         deaf,
         live,
         ptt,
         denoise,
+        denoise_mode,
+        aec,
+        low_latency,
         speakerphone,
         vkey,
         levels,
@@ -378,6 +516,7 @@ pub fn open(
         fail_out,
         peak,
         tone_left,
+        telemetry,
         me: me_id,
         mic: opened.mic,
         speakers: opened.speakers,
@@ -390,17 +529,51 @@ struct Opened {
     speakers: bool,
 }
 
+#[cfg(windows)]
+struct TimerPeriodGuard;
+
+#[cfg(windows)]
+impl TimerPeriodGuard {
+    fn new() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TimerPeriodGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(period: u32) -> u32;
+        }
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     pipe: VoicePipe,
     me: Arc<AtomicU32>,
     speaking: UnboundedSender<(u32, bool)>,
     stop: Arc<AtomicBool>,
+    wake: Wake,
     muted: Arc<AtomicBool>,
     deaf: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     ptt: Arc<AtomicBool>,
     denoise: Arc<AtomicBool>,
+    denoise_mode: Arc<AtomicU8>,
+    aec: Arc<AtomicBool>,
+    low_latency: Arc<AtomicBool>,
     speakerphone: Arc<AtomicBool>,
     vkey: Arc<AtomicBool>,
     levels: Arc<Mutex<HashMap<u32, Mix>>>,
@@ -414,8 +587,11 @@ fn run(
     fail_out: Arc<AtomicBool>,
     peak_out: Arc<AtomicU32>,
     tone_left: Arc<AtomicU32>,
+    telemetry: Arc<TelemetryAtomics>,
     ready: std::sync::mpsc::SyncSender<Opened>,
 ) {
+    #[cfg(windows)]
+    let _timer_period = TimerPeriodGuard::new();
     let cap_rates = Arc::new(AtomicU32::new(0));
     let play_rates = Arc::new(AtomicU32::new(0));
     let cap_opens = Arc::new(AtomicU32::new(0));
@@ -425,6 +601,7 @@ fn run(
     let deadline = Instant::now() + Duration::from_secs(2);
     let capture = spawn_capture(
         stop.clone(),
+        wake.clone(),
         input,
         reset_in,
         applied_in,
@@ -434,6 +611,7 @@ fn run(
     );
     let playback = spawn_playback(
         stop.clone(),
+        wake.clone(),
         output,
         reset_out,
         applied_out,
@@ -452,6 +630,21 @@ fn run(
     });
 
     let mut sender = Mic::new();
+    let mut aec_active = aec.load(Ordering::Relaxed);
+    let mut low_lat_active = low_latency.load(Ordering::Relaxed);
+    if let Some(s) = sender.as_mut() {
+        s.set_aec(if aec_active {
+            Some(default_aec())
+        } else {
+            None
+        });
+        s.set_frame_size(if low_lat_active {
+            FrameSize::Ms10
+        } else {
+            FrameSize::Ms20
+        });
+    }
+    let (mut ref_tx, mut ref_rx) = RingBuffer::<[f32; FRAME]>::new(RENDER_RING);
     let mut speakers = Speakers::new();
     let mut shown: HashMap<u32, bool> = HashMap::new();
     let mut cap_pace = Rate::new(cap_rate, RATE);
@@ -465,10 +658,12 @@ fn run(
     let mut tone_phase = 0.0f32;
     let mut duck = Duck::default();
     let mut margin = Margin::new(&SHORT);
+    let mut seen_short = SHORT.load(Ordering::Relaxed);
     let mut was_deaf = false;
     let mut captured = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
+        let mut need_aec_reset = false;
         if follow_open(&cap_opens, &mut seen_cap_open, &cap_rates, &mut seen_cap)
             || follow_rate(&cap_rates, &mut seen_cap)
         {
@@ -477,6 +672,7 @@ fn run(
             if let Some(rx) = cap_rx.as_mut() {
                 discard_consumer(rx);
             }
+            need_aec_reset = true;
         }
         if follow_open(
             &play_opens,
@@ -487,6 +683,13 @@ fn run(
         {
             play_pace = Rate::new(RATE, seen_play);
             pending_play.clear();
+            while ref_rx.pop().is_ok() {}
+            need_aec_reset = true;
+        }
+        let short_now = SHORT.load(Ordering::Relaxed);
+        if short_now != seen_short {
+            seen_short = short_now;
+            need_aec_reset = true;
         }
         let deaf_now = deaf.load(Ordering::Relaxed);
         if deaf_now && !was_deaf {
@@ -510,10 +713,33 @@ fn run(
             keyed,
         );
         if let Some(sender) = sender.as_mut() {
+            let want_aec = aec.load(Ordering::Relaxed);
+            if want_aec != aec_active {
+                aec_active = want_aec;
+                sender.set_aec(if aec_active {
+                    Some(default_aec())
+                } else {
+                    None
+                });
+                need_aec_reset = false;
+            }
+            let want_low_lat = low_latency.load(Ordering::Relaxed);
+            if want_low_lat != low_lat_active {
+                low_lat_active = want_low_lat;
+                sender.set_frame_size(if low_lat_active {
+                    FrameSize::Ms10
+                } else {
+                    FrameSize::Ms20
+                });
+            }
             let skipped = pull_capture(&mut cap_rx, &mut cap_pace, &mut cap_48, seen_cap);
             sender.skip(at_48k(skipped, seen_cap));
             // Samples the ring could not take are still time that passed.
-            sender.skip(at_48k(take_capture_dropped() as usize, seen_cap));
+            let cap_dropped = take_capture_dropped();
+            sender.skip(at_48k(cap_dropped as usize, seen_cap));
+            if skipped > 0 || cap_dropped > 0 {
+                need_aec_reset = true;
+            }
             // The microphone was away, so no samples arrived and the clock
             // stood still. Listeners would hear everything after it as late.
             let away = captured.elapsed();
@@ -521,17 +747,29 @@ fn run(
                 let behind = (away.as_secs_f64() * f64::from(RATE)) as u32;
                 sender.skip(behind.saturating_sub(cap_48.len() as u32));
                 captured = Instant::now();
+                need_aec_reset = true;
             } else if !cap_48.is_empty() || skipped > 0 {
                 captured = Instant::now();
             }
+            if need_aec_reset && aec_active {
+                sender.reset_aec();
+            }
             let (frames, rest) = cap_48.as_chunks::<FRAME>();
+            let mode = denoise_mode_from_u8(denoise_mode.load(Ordering::Relaxed));
+            let clean = denoise.load(Ordering::Relaxed) && mode != DenoiseMode::Off;
+            let use_duck = speakerphone.load(Ordering::Relaxed) && !aec_active;
             for frame in frames {
                 let frame: &[f32; FRAME] = frame;
+                let render = ref_rx.pop().unwrap_or([0.0f32; FRAME]);
+                if aec_active {
+                    sender.feed_render(&render);
+                }
                 let how = How {
                     open,
                     held: push,
-                    clean: denoise.load(Ordering::Relaxed),
-                    keep: duck.keep(speakerphone.load(Ordering::Relaxed), rms(frame)),
+                    clean,
+                    denoise_mode: mode,
+                    keep: duck.keep(use_duck, rms(frame)),
                 };
                 let shown = sender.frame(frame, how, |packet| pipe.send(packet));
                 remember_peak(&peak_out, shown);
@@ -553,6 +791,15 @@ fn run(
                     tone_left.fetch_sub(1, Ordering::Relaxed);
                     add_tone(&mut mix, &mut tone_phase);
                 }
+                if ref_tx.is_full() {
+                    let _ = ref_rx.pop();
+                }
+                let _ = ref_tx.push(mix);
+                let drifted =
+                    trim_render_ring(&mut ref_rx, RENDER_MAX_LAG_FRAMES, RENDER_KEEP_FRAMES);
+                if drifted > 0 {
+                    RENDER_DRIFT_DROPS.fetch_add(drifted as u64, Ordering::Relaxed);
+                }
                 duck.played(rms(&mix));
                 let before = pending_play.len();
                 play_pace.convert(&mix, &mut pending_play);
@@ -562,10 +809,11 @@ fn run(
             let written = done.len();
             pending_play.drain(..written);
         }
-        let (filled, late) = speakers.health();
-        CONCEALED.store(filled, Ordering::Relaxed);
-        LATE.store(late, Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(2));
+        let stats = speakers.stats();
+        CONCEALED.store(stats.concealed, Ordering::Relaxed);
+        LATE.store(stats.late, Ordering::Relaxed);
+        telemetry.store(stats);
+        wait_wake(&wake, Duration::from_millis(2));
     }
     let _ = cap_thread.join();
     let _ = play_thread.join();
@@ -651,6 +899,22 @@ static CONCEALED: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 /// Times the speakers wanted sound that was not ready.
 static SHORT: AtomicU32 = AtomicU32::new(0);
+/// Stale AEC reference frames dropped when the render ring drifted ahead.
+#[allow(dead_code)]
+static RENDER_DRIFT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps the AEC render reference ring bounded so accumulated clock mismatch
+/// never turns into unbounded reference lag. Returns stale frames discarded.
+fn trim_render_ring(rx: &mut Consumer<[f32; FRAME]>, max_lag: usize, keep: usize) -> usize {
+    let mut dropped = 0;
+    if rx.slots() > max_lag {
+        let keep = keep.min(max_lag);
+        while rx.slots() > keep && rx.pop().is_ok() {
+            dropped += 1;
+        }
+    }
+    dropped
+}
 
 #[cfg(test)]
 pub fn shorts() -> u32 {
@@ -705,6 +969,7 @@ fn add_tone(mix: &mut [f32], phase: &mut f32) {
 #[allow(clippy::too_many_arguments)]
 fn preview_loop(
     stop: Arc<AtomicBool>,
+    wake: Wake,
     input: Arc<Mutex<String>>,
     output: Arc<Mutex<String>>,
     reset_in: Arc<AtomicBool>,
@@ -723,6 +988,7 @@ fn preview_loop(
     let deadline = Instant::now() + Duration::from_secs(2);
     let capture = spawn_capture(
         stop.clone(),
+        wake.clone(),
         input,
         reset_in,
         applied_in,
@@ -732,6 +998,7 @@ fn preview_loop(
     );
     let playback = spawn_playback(
         stop.clone(),
+        wake.clone(),
         output,
         reset_out,
         applied_out,
@@ -793,7 +1060,7 @@ fn preview_loop(
                 pending.drain(..written);
             }
         }
-        thread::sleep(Duration::from_millis(2));
+        wait_wake(&wake, Duration::from_millis(2));
     }
     let _ = cap_thread.join();
     let _ = play_thread.join();
@@ -813,8 +1080,10 @@ fn wait_device<T>(started: DeviceStart<T>, deadline: Instant) -> (u32, T, bool, 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_capture(
     stop: Arc<AtomicBool>,
+    wake: Wake,
     name: Arc<Mutex<String>>,
     reset: Arc<AtomicBool>,
     applied: Arc<Mutex<String>>,
@@ -826,7 +1095,7 @@ fn spawn_capture(
     let (ready_tx, ready) = std::sync::mpsc::sync_channel(1);
     let thread = thread::spawn(move || {
         capture_thread(
-            stop, producer, ready_tx, name, reset, applied, failed, rate_out, opens,
+            stop, wake, producer, ready_tx, name, reset, applied, failed, rate_out, opens,
         )
     });
     DeviceStart {
@@ -839,6 +1108,7 @@ fn spawn_capture(
 #[allow(clippy::too_many_arguments)]
 fn spawn_playback(
     stop: Arc<AtomicBool>,
+    wake: Wake,
     name: Arc<Mutex<String>>,
     reset: Arc<AtomicBool>,
     applied: Arc<Mutex<String>>,
@@ -851,7 +1121,8 @@ fn spawn_playback(
     let (ready_tx, ready) = std::sync::mpsc::sync_channel(1);
     let thread = thread::spawn(move || {
         playback_thread(
-            stop, consumer, ready_tx, name, reset, applied, failed, rate_out, opens, play_need,
+            stop, wake, consumer, ready_tx, name, reset, applied, failed, rate_out, opens,
+            play_need,
         )
     });
     DeviceStart {
@@ -865,6 +1136,7 @@ fn spawn_playback(
 #[allow(clippy::too_many_arguments)]
 fn capture_thread(
     stop: Arc<AtomicBool>,
+    wake: Wake,
     mut producer: Producer<f32>,
     ready: std::sync::mpsc::SyncSender<(bool, u32)>,
     name: Arc<Mutex<String>>,
@@ -915,7 +1187,7 @@ fn capture_thread(
                             let _ = ready.send((false, RATE));
                             announced = true;
                         }
-                        thread::sleep(Duration::from_millis(400));
+                        wait_wake(&wake, Duration::from_millis(400));
                         continue;
                     }
                     keep_opened(&name, &chosen, &opened_name);
@@ -935,7 +1207,7 @@ fn capture_thread(
                     unsafe { alsa::snd_pcm_close(old.pcm) };
                 }
             }
-            thread::sleep(Duration::from_millis(2));
+            wait_wake(&wake, Duration::from_millis(2));
             continue;
         }
         let frames = (read as usize).min(FRAME);
@@ -950,6 +1222,7 @@ fn capture_thread(
 #[allow(clippy::too_many_arguments)]
 fn playback_thread(
     stop: Arc<AtomicBool>,
+    wake: Wake,
     mut consumer: Consumer<f32>,
     ready: std::sync::mpsc::SyncSender<(bool, u32)>,
     name: Arc<Mutex<String>>,
@@ -1004,7 +1277,7 @@ fn playback_thread(
                             let _ = ready.send((false, RATE));
                             announced = true;
                         }
-                        thread::sleep(Duration::from_millis(400));
+                        wait_wake(&wake, Duration::from_millis(400));
                         continue;
                     }
                     keep_opened(&name, &chosen, &opened_name);
@@ -1019,7 +1292,7 @@ fn playback_thread(
             // The device still has sound to play, so there is time to wait for
             // the rest of this block. Filling it with silence now is a click.
             if consumer.slots() < FRAME && alsa::queued(handle) > (FRAME / 2) as i64 {
-                thread::sleep(Duration::from_millis(1));
+                wait_wake(&wake, Duration::from_millis(1));
                 continue;
             }
             let enough = consumer.slots() >= FRAME;
@@ -1045,6 +1318,9 @@ fn playback_thread(
         match wrote.1 {
             PcmStep::Done => pending = None,
             PcmStep::Pending => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let wait = unsafe { alsa::snd_pcm_wait(handle, 20) };
                 if wait < 0 {
                     match classify_pcm(wait as i64) {
@@ -1291,6 +1567,7 @@ fn capture_overrun_total() -> u32 {
 #[allow(clippy::too_many_arguments)]
 fn capture_thread(
     stop: Arc<AtomicBool>,
+    wake: Wake,
     mut producer: Producer<f32>,
     ready: std::sync::mpsc::SyncSender<(bool, u32)>,
     name: Arc<Mutex<String>>,
@@ -1341,7 +1618,7 @@ fn capture_thread(
                             let _ = ready.send((false, RATE));
                             announced = true;
                         }
-                        thread::sleep(Duration::from_millis(400));
+                        wait_wake(&wake, Duration::from_millis(400));
                         continue;
                     }
                     let opened = current
@@ -1358,7 +1635,7 @@ fn capture_thread(
         };
         if held.broken.load(Ordering::Relaxed) {
             current = None;
-            thread::sleep(Duration::from_millis(200));
+            wait_wake(&wake, Duration::from_millis(200));
             continue;
         }
         while let Ok(sample) = held.incoming.pop() {
@@ -1366,7 +1643,7 @@ fn capture_thread(
                 break;
             }
         }
-        thread::sleep(Duration::from_millis(2));
+        wait_wake(&wake, Duration::from_millis(2));
     }
 }
 
@@ -1381,6 +1658,7 @@ struct HeldOutput {
 #[allow(clippy::too_many_arguments)]
 fn playback_thread(
     stop: Arc<AtomicBool>,
+    wake: Wake,
     consumer: Consumer<f32>,
     ready: std::sync::mpsc::SyncSender<(bool, u32)>,
     name: Arc<Mutex<String>>,
@@ -1462,7 +1740,7 @@ fn playback_thread(
                         let _ = ready.send((false, RATE));
                         announced = true;
                     }
-                    thread::sleep(Duration::from_millis(400));
+                    wait_wake(&wake, Duration::from_millis(400));
                     continue;
                 }
             }
@@ -1472,10 +1750,10 @@ fn playback_thread(
         };
         if held.broken.load(Ordering::Relaxed) {
             current = None;
-            thread::sleep(Duration::from_millis(200));
+            wait_wake(&wake, Duration::from_millis(200));
             continue;
         }
-        thread::sleep(Duration::from_millis(20));
+        wait_wake(&wake, Duration::from_millis(20));
     }
 }
 
@@ -2680,6 +2958,40 @@ mod tests {
         assert_eq!(capture_skip(9_600, 48_000), 0);
         assert_eq!(capture_skip(16_384, 48_000), 16_384 - 9_600);
         assert_eq!(at_48k(4_410, 44_100), 4_800);
+    }
+
+    #[test]
+    fn render_ring_trim_bounds_lag_and_keeps_latest_frames() {
+        let (mut tx, mut rx) = RingBuffer::<[f32; FRAME]>::new(RENDER_RING);
+        for i in 0..4 {
+            let mut frame = [0.0f32; FRAME];
+            frame[0] = i as f32;
+            tx.push(frame).unwrap();
+        }
+        assert_eq!(
+            trim_render_ring(&mut rx, RENDER_MAX_LAG_FRAMES, RENDER_KEEP_FRAMES),
+            0
+        );
+        assert_eq!(rx.slots(), 4);
+
+        for i in 4..10 {
+            let mut frame = [0.0f32; FRAME];
+            frame[0] = i as f32;
+            tx.push(frame).unwrap();
+        }
+        assert_eq!(rx.slots(), 10);
+        assert_eq!(
+            trim_render_ring(&mut rx, RENDER_MAX_LAG_FRAMES, RENDER_KEEP_FRAMES),
+            8
+        );
+        assert_eq!(rx.slots(), RENDER_KEEP_FRAMES);
+        assert_eq!(rx.pop().unwrap()[0], 8.0);
+        assert_eq!(rx.pop().unwrap()[0], 9.0);
+
+        tx.push([1.0f32; FRAME]).unwrap();
+        tx.push([2.0f32; FRAME]).unwrap();
+        assert_eq!(trim_render_ring(&mut rx, 0, 5), 2);
+        assert_eq!(rx.slots(), 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use ryme_proto::{parse_invite, Invite, DEFAULT_PORT};
@@ -171,6 +171,12 @@ struct Slot {
     resume_channel: String,
     ptt: bool,
     denoise: bool,
+    denoise_mode: u8,
+    aec: bool,
+    low_latency: bool,
+    minimize_to_tray: bool,
+    has_tray: bool,
+    closing: bool,
     speakerphone: bool,
     muted: bool,
     deaf: bool,
@@ -180,9 +186,12 @@ struct Slot {
     aim: Aim,
     pref_tick: u64,
     tcp: bool,
+    rtt_ms: Option<u32>,
     server: [u8; 32],
     roster: HashMap<u32, u64>,
     levels: HashMap<u64, Level>,
+    quit_handler: Option<Arc<dyn Fn() + Send + Sync>>,
+    logout_wait: Arc<(Mutex<bool>, Condvar)>,
 }
 
 enum Ask {
@@ -198,25 +207,136 @@ enum Ask {
 #[derive(Clone)]
 pub struct Shutdown {
     slot: Arc<Mutex<Slot>>,
+    minimize_toast_shown: Arc<AtomicBool>,
 }
 
 impl Shutdown {
-    /// Tell the server this member is gone, and leave the socket up long enough
-    /// for that close to leave the machine.
+    /// Tell the server this member is gone. Call [`wait_logout`] to wait for
+    /// the disconnect to settle up to a short bound.
     pub fn hang_up(&self) -> bool {
-        let guard = self.slot.lock().unwrap();
-        if let Some(link) = guard.link.as_ref() {
-            link.logout();
-            true
+        let (has_link, logout_wait) = {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closing = true;
+            (guard.link.is_some(), guard.logout_wait.clone())
+        };
+        if has_link {
+            *logout_wait.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            let guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(link) = guard.link.as_ref() {
+                link.logout();
+                return true;
+            }
+        }
+        notify_logout_done(&logout_wait);
+        false
+    }
+
+    /// Wait up to `max` for the in-flight logout disconnect to finish.
+    pub fn wait_logout(&self, max: Duration) -> bool {
+        let logout_wait = self
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .logout_wait
+            .clone();
+        let guard = logout_wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return true;
+        }
+        let (guard, _) = logout_wait
+            .1
+            .wait_timeout_while(guard, max, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+
+    /// Drop audio streams, preview, and network link outside the slot mutex so
+    /// destructors can never deadlock against lock holders.
+    pub fn close_all(&self) {
+        let (ear, preview, link, logout_wait) = {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closing = true;
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.rtt_ms = None;
+            (
+                guard.ear.take(),
+                guard.preview.take(),
+                guard.link.take(),
+                guard.logout_wait.clone(),
+            )
+        };
+        notify_logout_done(&logout_wait);
+        drop(ear);
+        drop(preview);
+        if let Some(link) = link {
+            link.cancel();
+            drop(link);
+        }
+    }
+
+    /// True while actively connected inside a voice channel.
+    #[allow(dead_code)]
+    pub fn in_call(&self) -> bool {
+        let guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.link.is_some() && !guard.channel.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub fn minimize_to_tray(&self) -> bool {
+        self.slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .minimize_to_tray
+    }
+
+    #[allow(dead_code)]
+    pub fn has_tray(&self) -> bool {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).has_tray
+    }
+
+    pub fn set_has_tray(&self, on: bool) {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).has_tray = on;
+    }
+
+    pub fn should_hide_on_close(&self) -> bool {
+        let guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.link.is_some()
+            && !guard.channel.is_empty()
+            && guard.minimize_to_tray
+            && guard.has_tray
+    }
+
+    /// Returns `true` once per process so the minimize-to-tray toast is shown
+    /// only the first time a live call is hidden.
+    pub fn mark_minimize_toast_shown(&self) -> bool {
+        !self.minimize_toast_shown.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn set_quit_handler(&self, handler: Arc<dyn Fn() + Send + Sync>) {
+        self.slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quit_handler = Some(handler);
+    }
+
+    pub fn request_quit(&self) {
+        let handler = self
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quit_handler
+            .clone();
+        if let Some(handler) = handler {
+            handler();
         } else {
-            false
+            let _ = slint::quit_event_loop();
         }
     }
 
     /// Flip the local mute and tell the server. The tray uses this when the
     /// card is hidden.
     pub fn toggle_mute(&self) {
-        let mut guard = self.slot.lock().unwrap();
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         guard.muted = !guard.muted;
         guard.pref_tick = guard.pref_tick.wrapping_add(1);
         if let Some(ear) = guard.ear.as_ref() {
@@ -231,11 +351,66 @@ impl Shutdown {
     }
 }
 
+pub(crate) fn show_minimize_toast(ui: &MainWindow, shutdown: &Shutdown) {
+    if !shutdown.mark_minimize_toast_shown() {
+        return;
+    }
+    ui.set_toast_text("Still in call — Ryme minimized to tray".into());
+    let weak = ui.as_weak();
+    slint::Timer::single_shot(Duration::from_secs(4), move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_toast_text("".into());
+        }
+    });
+}
+
+fn notify_logout_done(wait: &(Mutex<bool>, Condvar)) {
+    let mut done = wait.0.lock().unwrap_or_else(|e| e.into_inner());
+    *done = true;
+    wait.1.notify_all();
+}
+
+fn denoise_mode_from_u8(mode: u8) -> crate::mic::DenoiseMode {
+    match mode {
+        0 => crate::mic::DenoiseMode::Off,
+        2 => crate::mic::DenoiseMode::Strong,
+        _ => crate::mic::DenoiseMode::Balanced,
+    }
+}
+
+fn format_telemetry(rtt_ms: Option<u32>, telemetry: Option<crate::ear::AudioTelemetry>) -> String {
+    let Some(t) = telemetry else {
+        return String::new();
+    };
+    match rtt_ms {
+        Some(rtt) => format!("{rtt} ms · ±{:.0} ms · {:.1}%", t.jitter_ms, t.loss_pct),
+        None => format!("±{:.0} ms · {:.1}%", t.jitter_ms, t.loss_pct),
+    }
+}
+
+fn save_audio_pref(guard: &Slot) {
+    local::store_audio(&local::AudioPref {
+        input: guard.input.clone(),
+        output: guard.output.clone(),
+        key: crate::ear::talk_key(),
+        speakerphone: guard.speakerphone,
+        aec: guard.aec,
+        denoise_mode: guard.denoise_mode,
+        low_latency: guard.low_latency,
+        minimize_to_tray: guard.minimize_to_tray,
+    });
+}
+
 pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
     let audio = local::load_audio();
     crate::ear::set_talk_key(audio.key);
     ui.set_talk_key(audio.key.to_string().into());
     ui.set_speakerphone(audio.speakerphone);
+    ui.set_aec_on(audio.aec);
+    ui.set_denoise_mode(audio.denoise_mode as i32);
+    ui.set_denoise(audio.denoise_mode != 0);
+    ui.set_low_latency(audio.low_latency);
+    ui.set_minimize_to_tray(audio.minimize_to_tray);
     ui.set_input_name(short_device(&audio.input, true).into());
     ui.set_output_name(short_device(&audio.output, false).into());
     ui.set_can_update(cfg!(not(feature = "no-self-update")));
@@ -252,7 +427,13 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
         pending_channel: None,
         resume_channel: String::new(),
         ptt: ui.get_ptt(),
-        denoise: ui.get_denoise(),
+        denoise: audio.denoise_mode != 0,
+        denoise_mode: audio.denoise_mode,
+        aec: audio.aec,
+        low_latency: audio.low_latency,
+        minimize_to_tray: audio.minimize_to_tray,
+        has_tray: false,
+        closing: false,
         speakerphone: audio.speakerphone,
         muted: ui.get_muted(),
         deaf: ui.get_deafened(),
@@ -261,25 +442,41 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
         aim: Aim::Outside,
         pref_tick: 0,
         tcp: false,
+        rtt_ms: None,
         server: [0; 32],
         roster: HashMap::new(),
         levels: HashMap::new(),
+        quit_handler: None,
+        logout_wait: Arc::new((Mutex::new(true), Condvar::new())),
     }));
+    let shutdown = Shutdown {
+        slot: slot.clone(),
+        minimize_toast_shown: Arc::new(AtomicBool::new(false)),
+    };
     let ask = Arc::new(Mutex::new(Ask::None));
     let notices = Arc::new(AtomicU64::new(0));
     let mut resuming = false;
     if let Some(saved) = local::load() {
+        let mode = if !saved.denoise {
+            0
+        } else if audio.denoise_mode == 0 {
+            1
+        } else {
+            audio.denoise_mode
+        };
         ui.set_display_name(saved.name.clone().into());
         if staged.is_none() {
             ui.set_invite(saved.invite.clone().into());
         }
-        ui.set_denoise(saved.denoise);
+        ui.set_denoise(mode != 0);
+        ui.set_denoise_mode(mode as i32);
         ui.set_muted(saved.muted);
         ui.set_deafened(saved.deaf);
         ui.set_ptt(saved.ptt);
         {
             let mut guard = slot.lock().unwrap();
-            guard.denoise = saved.denoise;
+            guard.denoise = mode != 0;
+            guard.denoise_mode = mode;
             guard.muted = saved.muted;
             guard.deaf = saved.deaf;
             guard.ptt = saved.ptt;
@@ -297,12 +494,21 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
             begin(ui, &slot, rt, &notices, false, 0);
         }
     } else if let Some(switches) = local::load_switches() {
-        ui.set_denoise(switches.denoise);
+        let mode = if !switches.denoise {
+            0
+        } else if audio.denoise_mode == 0 {
+            1
+        } else {
+            audio.denoise_mode
+        };
+        ui.set_denoise(mode != 0);
+        ui.set_denoise_mode(mode as i32);
         ui.set_muted(switches.muted);
         ui.set_deafened(switches.deaf);
         ui.set_ptt(switches.ptt);
         let mut guard = slot.lock().unwrap();
-        guard.denoise = switches.denoise;
+        guard.denoise = mode != 0;
+        guard.denoise_mode = mode;
         guard.muted = switches.muted;
         guard.deaf = switches.deaf;
         guard.ptt = switches.ptt;
@@ -445,29 +651,122 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
         let slot = slot.clone();
         move |on| {
             let mut guard = slot.lock().unwrap();
+            if guard.speakerphone == on {
+                return;
+            }
             guard.speakerphone = on;
             if let Some(ear) = guard.ear.as_ref() {
                 ear.set_speakerphone(on);
             }
-            local::store_audio(&local::AudioPref {
-                input: guard.input.clone(),
-                output: guard.output.clone(),
-                key: crate::ear::talk_key(),
-                speakerphone: on,
-            });
+            save_audio_pref(&guard);
         }
     });
 
     ui.on_set_denoise({
         let slot = slot.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            let mode = {
+                let mut guard = slot.lock().unwrap();
+                if guard.denoise == on && ((guard.denoise_mode != 0) == on) {
+                    return;
+                }
+                guard.denoise = on;
+                guard.denoise_mode = if on {
+                    if guard.denoise_mode == 0 {
+                        1
+                    } else {
+                        guard.denoise_mode
+                    }
+                } else {
+                    0
+                };
+                if let Some(ear) = guard.ear.as_ref() {
+                    ear.set_denoise_mode(denoise_mode_from_u8(guard.denoise_mode));
+                }
+                save_audio_pref(&guard);
+                guard.denoise_mode
+            };
+            if let Some(ui) = weak.upgrade() {
+                ui.set_denoise_mode(mode as i32);
+            }
+            keep_switches(&slot);
+        }
+    });
+
+    ui.on_set_denoise_mode({
+        let slot = slot.clone();
+        let weak = ui.as_weak();
+        move |raw| {
+            let mode = raw.clamp(0, 2) as u8;
+            let on = mode != 0;
+            {
+                let mut guard = slot.lock().unwrap();
+                if guard.denoise_mode == mode && guard.denoise == on {
+                    return;
+                }
+                guard.denoise_mode = mode;
+                guard.denoise = on;
+                if let Some(ear) = guard.ear.as_ref() {
+                    ear.set_denoise_mode(denoise_mode_from_u8(mode));
+                }
+                save_audio_pref(&guard);
+            }
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_denoise() != on {
+                    ui.set_denoise(on);
+                }
+            }
+            keep_switches(&slot);
+        }
+    });
+
+    ui.on_set_aec({
+        let slot = slot.clone();
         move |on| {
             let mut guard = slot.lock().unwrap();
-            guard.denoise = on;
-            if let Some(ear) = guard.ear.as_ref() {
-                ear.set_denoise(on);
+            if guard.aec == on {
+                return;
             }
-            drop(guard);
-            keep_switches(&slot);
+            guard.aec = on;
+            if let Some(ear) = guard.ear.as_ref() {
+                ear.set_aec(on);
+            }
+            save_audio_pref(&guard);
+        }
+    });
+
+    ui.on_set_low_latency({
+        let slot = slot.clone();
+        move |on| {
+            let mut guard = slot.lock().unwrap();
+            if guard.low_latency == on {
+                return;
+            }
+            guard.low_latency = on;
+            if let Some(ear) = guard.ear.as_ref() {
+                ear.set_low_latency(on);
+            }
+            save_audio_pref(&guard);
+        }
+    });
+
+    ui.on_set_minimize_to_tray({
+        let slot = slot.clone();
+        move |on| {
+            let mut guard = slot.lock().unwrap();
+            if guard.minimize_to_tray == on {
+                return;
+            }
+            guard.minimize_to_tray = on;
+            save_audio_pref(&guard);
+        }
+    });
+
+    ui.on_quit_app({
+        let shutdown = shutdown.clone();
+        move || {
+            shutdown.request_quit();
         }
     });
 
@@ -609,10 +908,17 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
 
     ui.on_request_close({
         let weak = ui.as_weak();
+        let shutdown = shutdown.clone();
         move || {
-            if let Some(ui) = weak.upgrade() {
-                let _ = ui.window().hide();
+            crate::ear::release_talk();
+            if shutdown.should_hide_on_close() {
+                if let Some(ui) = weak.upgrade() {
+                    show_minimize_toast(&ui, &shutdown);
+                    let _ = ui.window().hide();
+                }
+                return;
             }
+            shutdown.request_quit();
         }
     });
 
@@ -843,12 +1149,7 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
                 ui.set_capture_key(false);
             }
             let guard = slot.lock().unwrap();
-            local::store_audio(&local::AudioPref {
-                input: guard.input.clone(),
-                output: guard.output.clone(),
-                key,
-                speakerphone: guard.speakerphone,
-            });
+            save_audio_pref(&guard);
         }
     });
 
@@ -858,44 +1159,69 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
     let meter_notices = notices.clone();
     rt.spawn(async move {
         let mut seen_pref = 0u64;
+        let mut ticks = 0u64;
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
+            ticks = ticks.wrapping_add(1);
             let mut switched = None;
-            let level = {
-                let mut guard = meter_slot.lock().unwrap();
+            let (closing, level, no_mic, pref, muted_now, telemetry_update) = {
+                let mut guard = meter_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.closing {
+                    break;
+                }
                 if let Some((input, applied)) = device_fault(&guard) {
                     if input {
                         guard.input = applied.clone();
                     } else {
                         guard.output = applied.clone();
                     }
-                    local::store_audio(&local::AudioPref {
-                        input: guard.input.clone(),
-                        output: guard.output.clone(),
-                        key: crate::ear::talk_key(),
-                        speakerphone: guard.speakerphone,
-                    });
+                    save_audio_pref(&guard);
                     switched = Some((input, applied));
                 }
-                guard
+                let level = guard
                     .ear
                     .as_ref()
                     .map(|ear| ear.level())
                     .or_else(|| guard.preview.as_ref().map(|preview| preview.level()))
-                    .unwrap_or(0)
+                    .unwrap_or(0);
+                let no_mic = guard.ear.as_ref().is_some_and(|ear| !ear.mic);
+                let telemetry_update = if ticks % 5 == 0 {
+                    let in_call = guard.link.is_some() && !guard.channel.is_empty();
+                    let badge = if guard.link.is_some() {
+                        if guard.tcp {
+                            "TLS"
+                        } else {
+                            "QUIC"
+                        }
+                    } else {
+                        ""
+                    };
+                    let line = if in_call {
+                        format_telemetry(
+                            guard.rtt_ms,
+                            guard.ear.as_ref().map(|ear| ear.telemetry()),
+                        )
+                    } else {
+                        String::new()
+                    };
+                    Some((badge, line))
+                } else {
+                    None
+                };
+                (
+                    guard.closing,
+                    level,
+                    no_mic,
+                    guard.pref_tick,
+                    guard.muted,
+                    telemetry_update,
+                )
             };
-            let no_mic = meter_slot
-                .lock()
-                .unwrap()
-                .ear
-                .as_ref()
-                .is_some_and(|ear| !ear.mic);
+            if closing {
+                break;
+            }
             let overruns = crate::ear::take_capture_overruns();
             let keyed = crate::ear::key_is_down();
-            let (pref, muted_now) = {
-                let guard = meter_slot.lock().unwrap();
-                (guard.pref_tick, guard.muted)
-            };
             let paint_mute = pref != seen_pref;
             if paint_mute {
                 seen_pref = pref;
@@ -910,6 +1236,10 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
                 ui.set_mic_level(level as f32 / 100.0);
                 ui.set_keyed(keyed);
                 ui.set_input_fault(no_mic);
+                if let Some((badge, line)) = telemetry_update {
+                    ui.set_transport_badge(badge.into());
+                    ui.set_telemetry_line(line.into());
+                }
                 if paint_mute {
                     ui.set_muted(muted_now);
                 }
@@ -945,7 +1275,7 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
         listen_local(&slot);
     }
 
-    Shutdown { slot }
+    shutdown
 }
 
 fn device_fault(guard: &Slot) -> Option<(bool, String)> {
@@ -1054,12 +1384,7 @@ fn cycle_device(ui: &MainWindow, slot: &Arc<Mutex<Slot>>, input: bool) {
         }
         ui.set_output_name(short_device(&next, false).into());
     }
-    local::store_audio(&local::AudioPref {
-        input: guard.input.clone(),
-        output: guard.output.clone(),
-        key: crate::ear::talk_key(),
-        speakerphone: guard.speakerphone,
-    });
+    save_audio_pref(&guard);
 }
 
 fn listen_local(slot: &Arc<Mutex<Slot>>) {
@@ -1203,7 +1528,9 @@ fn begin(
                         return;
                     }
                     ear.set_ptt(guard.ptt);
-                    ear.set_denoise(guard.denoise);
+                    ear.set_denoise_mode(denoise_mode_from_u8(guard.denoise_mode));
+                    ear.set_aec(guard.aec);
+                    ear.set_low_latency(guard.low_latency);
                     ear.set_speakerphone(guard.speakerphone);
                     ear.set_muted(guard.muted);
                     ear.set_deaf(guard.deaf);
@@ -1256,7 +1583,11 @@ fn begin(
                             };
                             last_ms = Some(sample.ms);
                             last_at = std::time::Instant::now();
-                            let tcp = slot.lock().unwrap().tcp;
+                            let tcp = {
+                                let mut guard = slot.lock().unwrap();
+                                guard.rtt_ms = Some(sample.ms);
+                                guard.tcp
+                            };
                             let weak = weak.clone();
                             let ms = sample.ms;
                             let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -1297,12 +1628,26 @@ fn begin(
                             continue;
                         }
                         event = events.recv() => {
-                            let Some(event) = event else { break };
+                            let Some(event) = event else {
+                                let wait = slot.lock().unwrap_or_else(|e| e.into_inner()).logout_wait.clone();
+                                notify_logout_done(&wait);
+                                break;
+                            };
                             // The body below handles one control event.
                             if slot.lock().unwrap().generation != gen {
+                                let wait = slot.lock().unwrap_or_else(|e| e.into_inner()).logout_wait.clone();
+                                notify_logout_done(&wait);
                                 break;
                             }
                             if matches!(event, Event::Disconnected) {
+                                let (closing, logout_wait) = {
+                                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                    (guard.closing, guard.logout_wait.clone())
+                                };
+                                if closing {
+                                    notify_logout_done(&logout_wait);
+                                    break;
+                                }
                                 let held = {
                                     let mut guard = slot.lock().unwrap();
                                     if guard.generation != gen {
@@ -1312,6 +1657,7 @@ fn begin(
                                             link.cancel();
                                         }
                                         let ear = guard.ear.take();
+                                        guard.rtt_ms = None;
                                         guard.generation += 1;
                                         guard.resume_channel = match &guard.aim {
                                             Aim::Room(name) => name.clone(),
@@ -1714,6 +2060,7 @@ fn bump(slot: &Arc<Mutex<Slot>>) -> u64 {
     }
     guard.ear = None;
     guard.preview = None;
+    guard.rtt_ms = None;
     guard.generation += 1;
     guard.generation
 }
@@ -1755,6 +2102,7 @@ fn show_ping(ui: &MainWindow, ms: u32, tcp: bool, age: Duration) {
     ui.set_ping_text(text.into());
     ui.set_ping_hot(hot);
     ui.set_ping_on(true);
+    ui.set_transport_badge(if tcp { "TLS" } else { "QUIC" }.into());
 }
 
 fn show(
@@ -1786,6 +2134,7 @@ fn show(
             (guard.levels.clone(), tcp)
         };
         ui.set_tcp(tcp);
+        ui.set_transport_badge(if tcp { "TLS" } else { "QUIC" }.into());
         ui.set_joining(false);
         ui.set_reconnecting(false);
         if entered {
@@ -1847,6 +2196,8 @@ fn clear(ui: &MainWindow) {
     ui.set_joining(false);
     ui.set_reconnecting(false);
     ui.set_tcp(false);
+    ui.set_transport_badge("".into());
+    ui.set_telemetry_line("".into());
     ui.set_ping_on(false);
     ui.set_joined(-1);
     ui.set_panel(0);

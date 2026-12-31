@@ -11,9 +11,10 @@ use ksni::menu::StandardItem;
 
 static STOP: Mutex<Option<crate::live::Shutdown>> = Mutex::new(None);
 static STATUS: Mutex<String> = Mutex::new(String::new());
+static HANDLE: Mutex<Option<ksni::blocking::Handle<LinuxTray>>> = Mutex::new(None);
 
 pub fn set_status(text: &str) {
-    *STATUS.lock().unwrap() = text.to_string();
+    *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
 }
 
 struct LinuxTray;
@@ -36,7 +37,7 @@ impl ksni::Tray for LinuxTray {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
-        let description = STATUS.lock().unwrap().clone();
+        let description = STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         ksni::ToolTip {
             title: "Ryme".into(),
             description,
@@ -59,7 +60,7 @@ impl ksni::Tray for LinuxTray {
             StandardItem {
                 label: "Mute".into(),
                 activate: Box::new(|_| {
-                    if let Some(stop) = STOP.lock().unwrap().as_ref() {
+                    if let Some(stop) = STOP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         stop.toggle_mute();
                     }
                 }),
@@ -77,23 +78,40 @@ impl ksni::Tray for LinuxTray {
 }
 
 pub fn shutdown() -> Option<crate::live::Shutdown> {
-    STOP.lock().unwrap().clone()
+    STOP.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn quit() {
-    let stop = STOP.lock().unwrap().take();
+    let stop = STOP.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(stop) = stop {
-        if stop.hang_up() {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
+        stop.request_quit();
+    } else {
+        let _ = slint::quit_event_loop();
     }
-    let _ = slint::quit_event_loop();
+}
+
+/// Signal any active Linux tray thread to exit without blocking or self-joining.
+pub fn request_stop() {
+    crate::x11_tray::request_stop();
+    if let Some(handle) = HANDLE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = handle.shutdown();
+    }
+}
+
+/// Cleanly shut down and join the active tray backend. Call from the main
+/// thread after the UI event loop exits.
+pub fn stop() {
+    crate::x11_tray::stop();
+    if let Some(handle) = HANDLE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        handle.shutdown().wait();
+    }
+    *STOP.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// `Ok` when the icon is up. The shutdown handle comes back when the desktop
 /// has no status notifier, so the caller can fall back to another tray.
 pub fn install(shutdown: crate::live::Shutdown) -> Result<(), crate::live::Shutdown> {
-    *STOP.lock().unwrap() = Some(shutdown);
+    *STOP.lock().unwrap_or_else(|e| e.into_inner()) = Some(shutdown);
     // i3bar shows XEmbed icons. A StatusNotifier watcher can still be running
     // from a login helper, and that icon never appears on the i3 bar.
     if crate::x11_tray::available() {
@@ -104,9 +122,13 @@ pub fn install(shutdown: crate::live::Shutdown) -> Result<(), crate::live::Shutd
     }
     match LinuxTray.spawn() {
         Ok(handle) => {
-            Box::leak(Box::new(handle));
+            *HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             Ok(())
         }
-        Err(_) => Err(STOP.lock().unwrap().take().expect("shutdown")),
+        Err(_) => Err(STOP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("shutdown")),
     }
 }

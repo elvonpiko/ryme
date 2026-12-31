@@ -358,7 +358,6 @@ pub struct AudioPref {
     pub aec: bool,
     /// 0 = Off, 1 = Balanced (default), 2 = Strong.
     pub denoise_mode: u8,
-    pub low_latency: bool,
     pub minimize_to_tray: bool,
 }
 
@@ -386,7 +385,9 @@ fn parse_audio(text: &str) -> AudioPref {
         Some("2") => 2,
         _ => 1,
     };
-    let low_latency = lines.next().is_some_and(|line| line == "1");
+    // Consume legacy line 7 (`low_latency`) so older config files keep line 8
+    // (`minimize_to_tray`) aligned without failing to load.
+    let _legacy_low_latency = lines.next();
     let minimize_to_tray = lines.next().map(|line| line != "0").unwrap_or(true);
     AudioPref {
         input,
@@ -395,7 +396,6 @@ fn parse_audio(text: &str) -> AudioPref {
         speakerphone,
         aec,
         denoise_mode,
-        low_latency,
         minimize_to_tray,
     }
 }
@@ -408,12 +408,11 @@ fn format_audio(pref: &AudioPref) -> String {
     };
     let mode = pref.denoise_mode.min(2);
     format!(
-        "{}\n{}\n{key}\n{}\n{}\n{mode}\n{}\n{}\n",
+        "{}\n{}\n{key}\n{}\n{}\n{mode}\n0\n{}\n",
         device_name(&pref.input),
         device_name(&pref.output),
         if pref.speakerphone { "1" } else { "0" },
         if pref.aec { "1" } else { "0" },
-        if pref.low_latency { "1" } else { "0" },
         if pref.minimize_to_tray { "1" } else { "0" },
     )
 }
@@ -590,8 +589,13 @@ mod tests {
         assert!(legacy.speakerphone);
         assert!(legacy.aec);
         assert_eq!(legacy.denoise_mode, 1);
-        assert!(!legacy.low_latency);
         assert!(legacy.minimize_to_tray);
+
+        // Existing v0.2.0 config with legacy `low_latency = 1` still loads cleanly
+        // and preserves `minimize_to_tray = 0` on line 8.
+        let v020 = super::parse_audio("mic0\nspk0\nV\n0\n1\n2\n1\n0\n");
+        assert_eq!(v020.denoise_mode, 2);
+        assert!(!v020.minimize_to_tray);
 
         let custom = super::AudioPref {
             input: "mic1".into(),
@@ -600,14 +604,12 @@ mod tests {
             speakerphone: false,
             aec: false,
             denoise_mode: 2,
-            low_latency: true,
             minimize_to_tray: false,
         };
         let parsed = super::parse_audio(&super::format_audio(&custom));
         assert_eq!(parsed.key, 'G');
         assert!(!parsed.aec);
         assert_eq!(parsed.denoise_mode, 2);
-        assert!(parsed.low_latency);
         assert!(!parsed.minimize_to_tray);
     }
 

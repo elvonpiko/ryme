@@ -468,7 +468,6 @@ export component MainWindow inherits Window {
     callback set-denoise(bool);
     callback set-denoise-mode(int);
     callback set-aec(bool);
-    callback set-low-latency(bool);
     callback set-minimize-to-tray(bool);
     callback set-speakerphone(bool);
     callback quit-app();
@@ -527,10 +526,6 @@ export component MainWindow inherits Window {
     in-out property <bool> aec-on: true;
     changed aec-on => {
         root.set-aec(root.aec-on);
-    }
-    in-out property <bool> low-latency: false;
-    changed low-latency => {
-        root.set-low-latency(root.low-latency);
     }
     in-out property <bool> minimize-to-tray: true;
     changed minimize-to-tray => {
@@ -1558,17 +1553,6 @@ export component MainWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     Switch { on <=> root.aec-on; }
-                                }
-                            }
-                        }
-                        Rectangle {
-                            height: 36px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text { text: "Ultra-low latency (10 ms)"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
-                                VerticalLayout {
-                                    alignment: center;
-                                    Switch { on <=> root.low-latency; }
                                 }
                             }
                         }

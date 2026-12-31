@@ -17,3 +17,12 @@ crates/opusic-sys wraps libopus.
 BSD-3-Clause. The notice is crates/opusic-sys/opus/COPYING, and
 binary packages ship that file as Opus-COPYING.
 The wrapper is Boost Software License 1.0, see crates/opusic-sys/LICENSE
+
+Sonora AEC3 / WebRTC Echo Canceller 3
+sonora-aec3 (and the 3-band polyphase splitting filter in src/dsp.rs) is a
+pure-Rust port of WebRTC Echo Canceller 3.
+BSD-3-Clause.
+Copyright (c) 2011, The WebRTC Project Authors. All rights reserved.
+Copyright (c) 2016, Arun Raghavan and contributors. All rights reserved.
+Copyright (c) 2026, dignifiedquire. All rights reserved.
+https://github.com/dignifiedquire/sonora

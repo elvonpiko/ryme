@@ -717,3 +717,187 @@ async fn invalid_invite_banned_card_and_version_mismatch_rejection() {
     wait_people(admin, key, 0).await;
     server_task.abort();
 }
+
+async fn run_room_lifecycle_suite(label: &str, use_tcp: bool) {
+    let _guard = TEST_LOCK.lock().await;
+    let dir = TempDir::new(label);
+    let identity = Identity::generate().unwrap();
+    let door = Door::generate().unwrap();
+    let host_key = door.host;
+    let host_addr = admin_addr(dir.path());
+    let server = Server::bind_identity(
+        "127.0.0.1:0".parse().unwrap(),
+        identity,
+        door,
+        Some(host_addr),
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    server.allow("Room2");
+    let invite = server.invite("127.0.0.1");
+    let server_task = tokio::spawn(async move {
+        server.serve().await;
+    });
+    let _ = host_cmd(host_addr, host_key, "status").await;
+
+    let dial_one = |name: &str, card: u64, resume: [u8; 32]| {
+        let inv = invite.clone();
+        let name = name.to_string();
+        async move {
+            if use_tcp {
+                connect_tcp_invite(&inv, &name, card, resume).await
+            } else {
+                connect(&inv, &name, card, resume).await
+            }
+        }
+    };
+
+    let mut alice = dial_one("Alice", 1, [0; 32]).await.unwrap();
+    let bob = dial_one("Bob", 2, [0; 32]).await.unwrap();
+    let carol = dial_one("Carol", 3, [0; 32]).await.unwrap();
+    assert_eq!(alice.tcp, use_tcp);
+    assert_eq!(bob.tcp, use_tcp);
+    assert_eq!(carol.tcp, use_tcp);
+    wait_people(host_addr, host_key, 3).await;
+
+    let send_pkt = |live: &Live, seq: u32, tag: u8| {
+        live.voice.send(
+            encode_voice(&VoicePacket {
+                speaker: 0,
+                seq,
+                timestamp: seq * 960,
+                flags: 0,
+                payload: vec![tag, seq as u8, 7],
+            })
+            .unwrap(),
+        );
+    };
+    let count_from = |live: &Live, who: u32| -> usize {
+        let mut n = 0;
+        while let Some((_, raw)) = live.voice.try_recv() {
+            if let Ok(pkt) = decode_voice(&raw) {
+                if pkt.speaker == who {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+
+    // 1. Mute blocks outgoing voice relay.
+    alice.link.mute(true);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = count_from(&bob, alice.me);
+    for seq in 0..6 {
+        send_pkt(&alice, seq, 0xA1);
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        count_from(&bob, alice.me),
+        0,
+        "{label}: muted speaker leaked voice"
+    );
+    alice.link.mute(false);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    for seq in 10..16 {
+        send_pkt(&alice, seq, 0xA2);
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        count_from(&bob, alice.me) >= 3,
+        "{label}: unmuted speaker was not heard"
+    );
+
+    // 2. Deafen blocks incoming voice while still allowing outgoing voice.
+    bob.link.deafen(true);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = count_from(&bob, alice.me);
+    let _ = count_from(&alice, bob.me);
+    for seq in 20..26 {
+        send_pkt(&alice, seq, 0xA3);
+        send_pkt(&bob, seq, 0xB3);
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        count_from(&bob, alice.me),
+        0,
+        "{label}: deafened listener received voice"
+    );
+    assert!(
+        count_from(&alice, bob.me) >= 3,
+        "{label}: deafened user could not speak"
+    );
+    bob.link.deafen(false);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 3. Channel switching isolates voice and chat cleanly.
+    carol.link.join("Room2");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(
+                alice.events.recv().await,
+                Some(Event::PeerLeft { user_id }) if user_id == carol.me
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("alice did not see carol leave Lobby for Room2");
+    carol.link.release_voice();
+    let _ = count_from(&alice, carol.me);
+    let _ = count_from(&carol, alice.me);
+    for seq in 30..36 {
+        send_pkt(&carol, seq, 0xC1);
+        send_pkt(&alice, seq, 0xA4);
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        count_from(&alice, carol.me),
+        0,
+        "{label}: Room2 voice leaked to Lobby"
+    );
+    assert_eq!(
+        count_from(&carol, alice.me),
+        0,
+        "{label}: Lobby voice leaked to Room2"
+    );
+
+    // 4. Abrupt disconnect + resume reconnect on locked server + logout revocation.
+    assert_eq!(host_cmd(host_addr, host_key, "lock").await, "ok");
+    let bob_id = bob.me;
+    let bob_resume = bob.resume;
+    bob.link.cancel();
+    drop(bob);
+    wait_peer_left(&mut alice.events, bob_id).await;
+
+    let bob2 = dial_one("Bob", 2, bob_resume)
+        .await
+        .expect("resume reconnect failed on locked server");
+    let bob2_id = bob2.me;
+    let bob2_resume = bob2.resume;
+    assert_ne!(bob2_resume, bob_resume);
+
+    bob2.link.logout();
+    drop(bob2);
+    wait_peer_left(&mut alice.events, bob2_id).await;
+
+    match dial_one("Bob", 2, bob2_resume).await {
+        Err(LinkError::Rejected(reason)) => assert!(reason.contains("locked"), "{reason}"),
+        Err(other) => panic!("{label}: expected locked after logout, got {other:?}"),
+        Ok(_) => panic!("{label}: logged-out resume grant was still accepted"),
+    }
+
+    logout_all(vec![alice, carol], host_addr, host_key).await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_room_reconnect_channel_switch_mute_deafen_and_quit() {
+    run_room_lifecycle_suite("life-tcp", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quic_room_reconnect_channel_switch_mute_deafen_and_quit() {
+    run_room_lifecycle_suite("life-quic", false).await;
+}

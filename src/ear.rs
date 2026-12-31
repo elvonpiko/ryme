@@ -16,7 +16,7 @@ use ryme_server::VoicePipe;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::dsp::{default_aec, peak, rms, Rate, FRAME, RATE};
-use crate::mic::{DenoiseMode, FrameSize, How, Mic};
+use crate::mic::{DenoiseMode, How, Mic};
 pub use crate::playout::Mix;
 use crate::playout::{PlayoutStats, Speakers};
 
@@ -112,7 +112,7 @@ pub struct Ear {
     denoise: Arc<AtomicBool>,
     denoise_mode: Arc<AtomicU8>,
     aec: Arc<AtomicBool>,
-    low_latency: Arc<AtomicBool>,
+    tcp: Arc<AtomicBool>,
     speakerphone: Arc<AtomicBool>,
     vkey: Arc<AtomicBool>,
     levels: Arc<Mutex<HashMap<u32, Mix>>>,
@@ -192,8 +192,8 @@ impl Ear {
         self.aec.store(on, Ordering::Relaxed);
     }
 
-    pub fn set_low_latency(&self, on: bool) {
-        self.low_latency.store(on, Ordering::Relaxed);
+    pub fn set_tcp(&self, tcp: bool) {
+        self.tcp.store(tcp, Ordering::Relaxed);
     }
 
     pub fn telemetry(&self) -> AudioTelemetry {
@@ -400,6 +400,7 @@ pub fn open(
     gate: Gate,
     input: &str,
     output: &str,
+    is_tcp: bool,
 ) -> Ear {
     let stop = Arc::new(AtomicBool::new(false));
     let wake = new_wake();
@@ -410,7 +411,7 @@ pub fn open(
     let denoise = Arc::new(AtomicBool::new(gate.denoise));
     let denoise_mode = Arc::new(AtomicU8::new(if gate.denoise { 1 } else { 0 }));
     let aec = Arc::new(AtomicBool::new(true));
-    let low_latency = Arc::new(AtomicBool::new(false));
+    let tcp = Arc::new(AtomicBool::new(is_tcp));
     let speakerphone = Arc::new(AtomicBool::new(gate.speakerphone));
     let vkey = Arc::new(AtomicBool::new(false));
     let levels = Arc::new(Mutex::new(HashMap::new()));
@@ -437,7 +438,7 @@ pub fn open(
         let denoise = denoise.clone();
         let denoise_mode = denoise_mode.clone();
         let aec = aec.clone();
-        let low_latency = low_latency.clone();
+        let tcp = tcp.clone();
         let speakerphone = speakerphone.clone();
         let vkey = vkey.clone();
         let levels = levels.clone();
@@ -467,7 +468,7 @@ pub fn open(
                 denoise,
                 denoise_mode,
                 aec,
-                low_latency,
+                tcp,
                 speakerphone,
                 vkey,
                 levels,
@@ -502,7 +503,7 @@ pub fn open(
         denoise,
         denoise_mode,
         aec,
-        low_latency,
+        tcp,
         speakerphone,
         vkey,
         levels,
@@ -573,7 +574,7 @@ fn run(
     denoise: Arc<AtomicBool>,
     denoise_mode: Arc<AtomicU8>,
     aec: Arc<AtomicBool>,
-    low_latency: Arc<AtomicBool>,
+    tcp: Arc<AtomicBool>,
     speakerphone: Arc<AtomicBool>,
     vkey: Arc<AtomicBool>,
     levels: Arc<Mutex<HashMap<u32, Mix>>>,
@@ -631,21 +632,16 @@ fn run(
 
     let mut sender = Mic::new();
     let mut aec_active = aec.load(Ordering::Relaxed);
-    let mut low_lat_active = low_latency.load(Ordering::Relaxed);
     if let Some(s) = sender.as_mut() {
         s.set_aec(if aec_active {
             Some(default_aec())
         } else {
             None
         });
-        s.set_frame_size(if low_lat_active {
-            FrameSize::Ms10
-        } else {
-            FrameSize::Ms20
-        });
     }
     let (mut ref_tx, mut ref_rx) = RingBuffer::<[f32; FRAME]>::new(RENDER_RING);
     let mut speakers = Speakers::new();
+    speakers.set_tcp(tcp.load(Ordering::Relaxed));
     let mut shown: HashMap<u32, bool> = HashMap::new();
     let mut cap_pace = Rate::new(cap_rate, RATE);
     let mut play_pace = Rate::new(RATE, play_rate);
@@ -699,10 +695,41 @@ fn run(
             }
         }
         was_deaf = deaf_now;
+        speakers.set_tcp(tcp.load(Ordering::Relaxed));
         while let Some((arrived, packet)) = pipe.try_recv() {
             if !deaf_now {
                 speakers.push(arrived, &packet);
             }
+        }
+        // Mix playback first so freshly rendered frames are available to AEC3
+        // before processing capture, never injecting synthetic silence.
+        if let Some(tx) = play_tx.as_mut() {
+            let target = margin.staged(seen_play, play_need.load(Ordering::Relaxed));
+            let mut ready = RING - tx.slots() + pending_play.len();
+            while ready < target {
+                let mut mix = [0f32; FRAME];
+                let levels = levels.lock().unwrap().clone();
+                speakers.mix(Instant::now(), &levels, &mut mix, |id, on| {
+                    tell(&speaking, &mut shown, id, on)
+                });
+                if tone_left.load(Ordering::Relaxed) > 0 {
+                    tone_left.fetch_sub(1, Ordering::Relaxed);
+                    add_tone(&mut mix, &mut tone_phase);
+                }
+                if ref_tx.is_full() {
+                    let _ = ref_rx.pop();
+                    RENDER_DRIFT_DROPS.fetch_add(1, Ordering::Relaxed);
+                    need_aec_reset = true;
+                }
+                let _ = ref_tx.push(mix);
+                duck.played(rms(&mix));
+                let before = pending_play.len();
+                play_pace.convert(&mix, &mut pending_play);
+                ready += pending_play.len() - before;
+            }
+            let (done, _) = tx.push_partial_slice(&pending_play);
+            let written = done.len();
+            pending_play.drain(..written);
         }
         let who = me.load(Ordering::Relaxed);
         let push = ptt.load(Ordering::Relaxed);
@@ -723,15 +750,6 @@ fn run(
                 });
                 need_aec_reset = false;
             }
-            let want_low_lat = low_latency.load(Ordering::Relaxed);
-            if want_low_lat != low_lat_active {
-                low_lat_active = want_low_lat;
-                sender.set_frame_size(if low_lat_active {
-                    FrameSize::Ms10
-                } else {
-                    FrameSize::Ms20
-                });
-            }
             let skipped = pull_capture(&mut cap_rx, &mut cap_pace, &mut cap_48, seen_cap);
             sender.skip(at_48k(skipped, seen_cap));
             // Samples the ring could not take are still time that passed.
@@ -751,6 +769,11 @@ fn run(
             } else if !cap_48.is_empty() || skipped > 0 {
                 captured = Instant::now();
             }
+            let drifted = trim_render_ring(&mut ref_rx, RENDER_MAX_LAG_FRAMES, RENDER_KEEP_FRAMES);
+            if drifted > 0 {
+                RENDER_DRIFT_DROPS.fetch_add(drifted as u64, Ordering::Relaxed);
+                need_aec_reset = true;
+            }
             if need_aec_reset && aec_active {
                 sender.reset_aec();
             }
@@ -760,9 +783,13 @@ fn run(
             let use_duck = speakerphone.load(Ordering::Relaxed) && !aec_active;
             for frame in frames {
                 let frame: &[f32; FRAME] = frame;
-                let render = ref_rx.pop().unwrap_or([0.0f32; FRAME]);
-                if aec_active {
-                    sender.feed_render(&render);
+                // Drain all real playback frames produced since the previous
+                // capture step. Never inject synthetic zero-filled frames when
+                // capture runs ahead of playback.
+                while let Ok(render) = ref_rx.pop() {
+                    if aec_active {
+                        sender.feed_render(&render);
+                    }
                 }
                 let how = How {
                     open,
@@ -777,37 +804,8 @@ fn run(
             let rest = rest.len();
             cap_48.drain(..cap_48.len() - rest);
             tell(&speaking, &mut shown, who, open && sender.talking());
-        }
-        if let Some(tx) = play_tx.as_mut() {
-            let target = margin.staged(seen_play, play_need.load(Ordering::Relaxed));
-            let mut ready = RING - tx.slots() + pending_play.len();
-            while ready < target {
-                let mut mix = [0f32; FRAME];
-                let levels = levels.lock().unwrap().clone();
-                speakers.mix(Instant::now(), &levels, &mut mix, |id, on| {
-                    tell(&speaking, &mut shown, id, on)
-                });
-                if tone_left.load(Ordering::Relaxed) > 0 {
-                    tone_left.fetch_sub(1, Ordering::Relaxed);
-                    add_tone(&mut mix, &mut tone_phase);
-                }
-                if ref_tx.is_full() {
-                    let _ = ref_rx.pop();
-                }
-                let _ = ref_tx.push(mix);
-                let drifted =
-                    trim_render_ring(&mut ref_rx, RENDER_MAX_LAG_FRAMES, RENDER_KEEP_FRAMES);
-                if drifted > 0 {
-                    RENDER_DRIFT_DROPS.fetch_add(drifted as u64, Ordering::Relaxed);
-                }
-                duck.played(rms(&mix));
-                let before = pending_play.len();
-                play_pace.convert(&mix, &mut pending_play);
-                ready += pending_play.len() - before;
-            }
-            let (done, _) = tx.push_partial_slice(&pending_play);
-            let written = done.len();
-            pending_play.drain(..written);
+        } else {
+            while ref_rx.pop().is_ok() {}
         }
         let stats = speakers.stats();
         CONCEALED.store(stats.concealed, Ordering::Relaxed);

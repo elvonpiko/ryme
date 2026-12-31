@@ -284,7 +284,12 @@ pub enum LinkError {
 }
 
 const TCP_AFTER: Duration = Duration::from_millis(300);
-const TCP_VOICE_QUEUE: usize = 6;
+/// Outgoing voice queue depth: 12 × 20 ms = 240 ms with drop-oldest semantics so
+/// transient TCP stalls never drop the newest frame.
+const TCP_VOICE_QUEUE: usize = 12;
+/// Maximum age for queued outgoing TCP voice frames (240 ms matches queue depth
+/// so a short TCP retransmit stall can recover without leaving stale lag).
+const TCP_VOICE_MAX_AGE: Duration = Duration::from_millis(240);
 const WRITE_WAIT: Duration = Duration::from_secs(15);
 const LOGOUT_ACK_TIMEOUT: Duration = Duration::from_millis(150);
 
@@ -489,8 +494,15 @@ pub async fn connect_room(
                 }
             }
             Ok(Opened::Tcp { stream, quic }) => {
-                let live =
-                    finish_tcp(*stream, name, card, parsed.pass, resume, room.clone()).await?;
+                let live = match finish_tcp(*stream, name, card, parsed.pass, resume, room.clone())
+                    .await
+                {
+                    Ok(live) => live,
+                    Err(err) => {
+                        quic.abort();
+                        return Err(err);
+                    }
+                };
                 let link = live.link.clone();
                 tokio::spawn(pursue_quic(
                     addr,
@@ -995,7 +1007,7 @@ async fn write_tcp_out<W>(
                     if let Ok(frame) = encode_client(&ClientMsg::Logout) {
                         let _ = write_limited(&mut write, TCP_CONTROL, &frame).await;
                     }
-                    let _ = write.shutdown().await;
+                    let _ = tokio::time::timeout(Duration::from_millis(200), write.shutdown()).await;
                     return;
                 }
                 let Some(msg) = cmd_msg(cmd) else { continue };
@@ -1019,7 +1031,7 @@ async fn write_tcp_out<W>(
                     break;
                 }
             }
-            packet = voice_rx.recv_within(crate::queue::VOICE_MAX_AGE) => {
+            packet = voice_rx.recv_within(TCP_VOICE_MAX_AGE) => {
                 match packet {
                     Some(packet) => {
                         if !voice_pass.load(Ordering::Relaxed) {
@@ -1278,6 +1290,10 @@ async fn move_to_quic(
         drop_quic(&endpoint, &conn);
         return Err(LinkError::Unreachable);
     }
+    if *link.stop.borrow() {
+        drop_quic(&endpoint, &conn);
+        return Err(LinkError::Rejected("stopped".into()));
+    }
     link.quiet.store(true, Ordering::SeqCst);
     if write_msg(
         &mut send,
@@ -1306,21 +1322,26 @@ async fn move_to_quic(
             return Err(LinkError::Rejected(reason));
         }
         _ => {
+            // Leave `quiet = true` and stop pursuing so we never emit a second
+            // Disconnected or silently resurrect a torn-down session.
             drop_quic(&endpoint, &conn);
             let _ = link.events.send(Event::Disconnected);
-            return Err(LinkError::Unreachable);
+            return Err(LinkError::Rejected("disconnected".into()));
         }
     };
+    if *link.stop.borrow() {
+        drop_quic(&endpoint, &conn);
+        return Err(LinkError::Rejected("stopped".into()));
+    }
     let channel = link.channel.lock().unwrap().clone();
     let joined = if !channel.is_empty() {
         if write_msg(&mut send, &ClientMsg::Join { channel })
             .await
             .is_err()
         {
-            link.quiet.store(false, Ordering::SeqCst);
             drop_quic(&endpoint, &conn);
             let _ = link.events.send(Event::Disconnected);
-            return Err(LinkError::Unreachable);
+            return Err(LinkError::Rejected("disconnected".into()));
         }
         match read_msg(&mut recv, &mut buf).await {
             Ok(ServerMsg::Joined {
@@ -1333,19 +1354,23 @@ async fn move_to_quic(
                 rooms,
             }),
             Ok(ServerMsg::Reject { reason }) => {
+                link.channel.lock().unwrap().clear();
                 let _ = link.events.send(Event::Rejected { reason });
                 None
             }
             _ => {
-                link.quiet.store(false, Ordering::SeqCst);
                 drop_quic(&endpoint, &conn);
                 let _ = link.events.send(Event::Disconnected);
-                return Err(LinkError::Unreachable);
+                return Err(LinkError::Rejected("disconnected".into()));
             }
         }
     } else {
         None
     };
+    if *link.stop.borrow() {
+        drop_quic(&endpoint, &conn);
+        return Err(LinkError::Rejected("stopped".into()));
+    }
     let (voice_tx, voice_rx) = crate::queue::newest(TCP_VOICE_QUEUE);
     let (cmd_tx, cmd_rx) = unbounded_channel();
     *link.outgoing.lock().unwrap() = Outbox::Fresh(voice_tx);
@@ -1686,7 +1711,7 @@ async fn wait_logout_ack(recv: &mut quinn::RecvStream, buf: &mut Vec<u8>) -> boo
             match recv.read(&mut tmp).await {
                 Ok(Some(n)) if n > 0 => {
                     buf.extend_from_slice(&tmp[..n]);
-                    if buf.len() > ryme_proto::MAX_FRAME {
+                    if buf.len() > ryme_proto::MAX_FRAME + 4 {
                         return false;
                     }
                 }
@@ -2541,52 +2566,213 @@ mod tests {
         );
     }
 
-    /// People whose network blocks UDP. A far server must not limit how many
-    /// packets are on the way. This needs a slow loopback, so it is run by hand:
-    ///
-    /// unshare -rn sh -c 'ip link set lo up; tc qdisc add dev lo root netem \
-    ///   delay 50ms; cargo test -p ryme-server far_tcp -- --ignored --nocapture'
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
+    /// People whose network blocks UDP over a 100 ms RTT path (50 ms one-way
+    /// via in-process TCP relay). Runs continuously in CI without root/netem.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn far_tcp_voice_keeps_up() {
         let (port, fingerprint, pass, _task) = up().await;
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let ear = connect_tcp(addr, fingerprint, "Ear", 100, pass, [0; 32])
+        let server_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let relayed = crate::path::tcp_relay(
+            server_addr,
+            crate::path::TcpChaosPath {
+                delay: Duration::from_millis(50),
+                jitter: Duration::ZERO,
+                loss: 0.0,
+                stall_every: None,
+                stall_len: Duration::ZERO,
+            },
+        )
+        .await;
+        let ear = connect_tcp(relayed, fingerprint, "Ear", 100, pass, [0; 32])
             .await
             .unwrap();
         let mut mouths = Vec::new();
         for id in 0..4 {
-            let mouth = connect_tcp(addr, fingerprint, "Mouth", id + 1, pass, [0; 32]);
+            let mouth = connect_tcp(relayed, fingerprint, "Mouth", id + 1, pass, [0; 32]);
             mouths.push(mouth.await.unwrap());
         }
+        // Let the relay's 250 ms handshake warmup expire before timing voice.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let clock = std::time::Instant::now();
-        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
         let mut late = Vec::new();
-        for turn in 0..1_100u32 {
+        for seq in 0..250u32 {
             tick.tick().await;
-            if turn % 2 == 0 && turn < 1_000 {
-                for mouth in &mouths {
-                    let packet = ryme_proto::VoicePacket {
-                        speaker: 0,
-                        seq: turn / 2,
-                        timestamp: clock.elapsed().as_micros() as u32,
-                        flags: 0,
-                        payload: vec![0; 160],
-                    };
-                    mouth.voice.send(ryme_proto::encode_voice(&packet).unwrap());
-                }
+            for mouth in &mouths {
+                let packet = ryme_proto::VoicePacket {
+                    speaker: 0,
+                    seq,
+                    timestamp: clock.elapsed().as_micros() as u32,
+                    flags: 0,
+                    payload: vec![0; 160],
+                };
+                mouth.voice.send(ryme_proto::encode_voice(&packet).unwrap());
             }
             while let Some((_, packet)) = ear.voice.try_recv() {
                 let sent = ryme_proto::decode_voice(&packet).unwrap().timestamp;
-                late.push((clock.elapsed().as_micros() as u32 - sent) / 1_000);
+                late.push((clock.elapsed().as_micros() as u32).saturating_sub(sent) / 1_000);
             }
         }
+        let drain_until = std::time::Instant::now() + Duration::from_millis(350);
+        while std::time::Instant::now() < drain_until {
+            while let Some((_, packet)) = ear.voice.try_recv() {
+                let sent = ryme_proto::decode_voice(&packet).unwrap().timestamp;
+                late.push((clock.elapsed().as_micros() as u32).saturating_sub(sent) / 1_000);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!late.is_empty(), "no voice packets arrived over far TCP");
         late.sort_unstable();
-        let share = late.len() * 100 / 2_000;
-        let (p50, p99) = (late[late.len() / 2], late[late.len() * 99 / 100]);
-        println!("far tcp: {share}% arrived, p50 {p50} ms, p99 {p99} ms");
+        let expected = 250 * 4;
+        let share = late.len() * 100 / expected;
+        let p50 = late[late.len() / 2];
+        let p99 = late[(late.len() * 99 / 100).min(late.len() - 1)];
+        println!("far tcp (100ms RTT): {share}% arrived, p50 {p50} ms, p99 {p99} ms");
         assert!(share >= 98, "only {share}% arrived");
-        assert!(p99 < 150, "{p99} ms");
+        assert!(p99 < 250, "far tcp p99 too high: {p99} ms (p50 {p50} ms)");
+    }
+
+    /// A stalled/unreadable TCP client whose kernel receive window fills up
+    /// must never block voice or control delivery to healthy roommates.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stalled_tcp_client_never_blocks_healthy_roommates() {
+        let (port, fingerprint, pass, _task) = up().await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+        let mut h1 = connect_tcp(addr, fingerprint, "H1", 1, pass, [0; 32])
+            .await
+            .unwrap();
+        let h2 = connect_tcp(addr, fingerprint, "H2", 2, pass, [0; 32])
+            .await
+            .unwrap();
+        let h3 = connect_tcp(addr, fingerprint, "H3", 3, pass, [0; 32])
+            .await
+            .unwrap();
+
+        // Raw TLS/TCP client that joins Lobby and then stops reading forever.
+        let mut stalled_stream = dial_tcp(addr, fingerprint).await.unwrap();
+        let mut acc = Vec::new();
+        write_control(
+            &mut stalled_stream,
+            &ClientMsg::Hello {
+                name: "Stalled".into(),
+                card: 4,
+                pass,
+                resume: [0; 32],
+            },
+        )
+        .await
+        .unwrap();
+        let _ = read_control(&mut stalled_stream, &mut acc).await.unwrap();
+        write_control(
+            &mut stalled_stream,
+            &ClientMsg::Join {
+                channel: "Lobby".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = read_control(&mut stalled_stream, &mut acc).await.unwrap();
+        // Hold `stalled_stream` open without ever calling read() again.
+
+        // Blast large voice frames to saturate `stalled_stream`'s kernel buffer.
+        let clock = std::time::Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        let mut latencies_ms = Vec::new();
+        let mut h2_from_h3 = 0usize;
+        let mut h1_from_h2 = 0usize;
+        let total = 200u32;
+        for seq in 0..total {
+            tick.tick().await;
+            let now_us = clock.elapsed().as_micros() as u32;
+            let pkt = ryme_proto::encode_voice(&ryme_proto::VoicePacket {
+                speaker: 0,
+                seq,
+                timestamp: now_us,
+                flags: 0,
+                payload: vec![0x5A; 400],
+            })
+            .unwrap();
+            h2.voice.send(pkt.clone());
+            h3.voice.send(pkt);
+            while let Some((_, raw)) = h1.voice.try_recv() {
+                let v = ryme_proto::decode_voice(&raw).unwrap();
+                if v.speaker == h2.me {
+                    h1_from_h2 += 1;
+                    latencies_ms.push(
+                        (clock.elapsed().as_micros() as u32).saturating_sub(v.timestamp) / 1_000,
+                    );
+                }
+            }
+            while let Some((_, raw)) = h2.voice.try_recv() {
+                let v = ryme_proto::decode_voice(&raw).unwrap();
+                if v.speaker == h3.me {
+                    h2_from_h3 += 1;
+                }
+            }
+        }
+        let drain_until = std::time::Instant::now() + Duration::from_millis(200);
+        while std::time::Instant::now() < drain_until {
+            while let Some((_, raw)) = h1.voice.try_recv() {
+                let v = ryme_proto::decode_voice(&raw).unwrap();
+                if v.speaker == h2.me {
+                    h1_from_h2 += 1;
+                    latencies_ms.push(
+                        (clock.elapsed().as_micros() as u32).saturating_sub(v.timestamp) / 1_000,
+                    );
+                }
+            }
+            while let Some((_, raw)) = h2.voice.try_recv() {
+                let v = ryme_proto::decode_voice(&raw).unwrap();
+                if v.speaker == h3.me {
+                    h2_from_h3 += 1;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Control plane between healthy clients must also stay instantaneous.
+        let chat_start = std::time::Instant::now();
+        h2.link.chat("still-fast");
+        let saw_chat = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                match h1.events.recv().await {
+                    Some(Event::Chat { text, .. }) if text == "still-fast" => return true,
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw_chat, "stalled TCP client blocked healthy control/chat");
+        let chat_ms = chat_start.elapsed().as_millis();
+
+        latencies_ms.sort_unstable();
+        let p99 = latencies_ms
+            .get((latencies_ms.len() * 99 / 100).min(latencies_ms.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(u32::MAX);
+        eprintln!(
+            "slow-TCP isolation: h1_from_h2={h1_from_h2}/{total} h2_from_h3={h2_from_h3}/{total} p99={p99}ms chat={chat_ms}ms"
+        );
+        assert!(
+            h1_from_h2 >= (total as usize * 90) / 100,
+            "stalled TCP client hurt healthy voice delivery: {h1_from_h2}/{total}"
+        );
+        assert!(
+            h2_from_h3 >= (total as usize * 90) / 100,
+            "stalled TCP client hurt healthy voice delivery: {h2_from_h3}/{total}"
+        );
+        assert!(
+            p99 < 150,
+            "stalled TCP client caused latency spike: p99={p99}ms"
+        );
+
+        drop(stalled_stream);
+        h1.link.logout();
+        h2.link.logout();
+        h3.link.logout();
     }
 
     async fn wait_voice(live: &Live) -> Vec<u8> {

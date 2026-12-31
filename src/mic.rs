@@ -2,8 +2,8 @@
 //!
 //! One 10 ms frame at a time: sanitize, cancel acoustic echo, remove rumble,
 //! run RNNoise for continuous suppression and speech detection, bring the
-//! level to where a listener expects it, and send it in 10 ms or 20 ms Opus
-//! packets while somebody is talking.
+//! level to where a listener expects it, and send it in 20 ms Opus packets
+//! while somebody is talking.
 
 use std::collections::VecDeque;
 
@@ -39,24 +39,6 @@ pub enum DenoiseMode {
     Strong,
 }
 
-/// Outgoing Opus packet duration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum FrameSize {
-    #[default]
-    Ms20,
-    Ms10,
-}
-
-impl FrameSize {
-    #[cfg(test)]
-    pub const fn samples(self) -> usize {
-        match self {
-            Self::Ms20 => FRAME * 2,
-            Self::Ms10 => FRAME,
-        }
-    }
-}
-
 /// What the person chose, read again for every frame.
 #[derive(Clone, Copy)]
 pub struct How {
@@ -83,7 +65,6 @@ pub struct Mic {
     room: Room,
     recent: VecDeque<Pcm>,
     encoder: Encoder,
-    frame_size: FrameSize,
     /// First half of a 20 ms packet.
     half: Option<Pcm>,
     talking: bool,
@@ -112,7 +93,6 @@ impl Mic {
             room: Room::new(),
             recent: VecDeque::with_capacity(BEFORE),
             encoder,
-            frame_size: FrameSize::Ms20,
             half: None,
             talking: false,
             seq: 0,
@@ -150,18 +130,6 @@ impl Mic {
     #[cfg(test)]
     pub fn aec_double_talk(&self) -> bool {
         self.aec.as_ref().is_some_and(|aec| aec.double_talk())
-    }
-
-    pub fn set_frame_size(&mut self, size: FrameSize) {
-        if self.frame_size != size {
-            self.frame_size = size;
-            self.half = None;
-        }
-    }
-
-    #[cfg(test)]
-    pub fn frame_size(&self) -> FrameSize {
-        self.frame_size
     }
 
     /// Captured sound was thrown away. The clock still has to pass over it.
@@ -269,18 +237,15 @@ impl Mic {
     }
 
     fn add(&mut self, pcm: Pcm, flags: u8, send: &mut impl FnMut(Vec<u8>)) {
-        match self.frame_size {
-            FrameSize::Ms10 => self.packet_samples(&pcm, self.clock, flags, send),
-            FrameSize::Ms20 => match self.half.take() {
-                None => self.half = Some(pcm),
-                Some(first) => {
-                    let start = self.clock.wrapping_sub(FRAME as u32);
-                    let mut buf = [0.0; PACKET];
-                    buf[..FRAME].copy_from_slice(&first);
-                    buf[FRAME..].copy_from_slice(&pcm);
-                    self.packet_samples(&buf, start, flags, send);
-                }
-            },
+        match self.half.take() {
+            None => self.half = Some(pcm),
+            Some(first) => {
+                let start = self.clock.wrapping_sub(FRAME as u32);
+                let mut buf = [0.0; PACKET];
+                buf[..FRAME].copy_from_slice(&first);
+                buf[FRAME..].copy_from_slice(&pcm);
+                self.packet_samples(&buf, start, flags, send);
+            }
         }
     }
 
@@ -291,40 +256,29 @@ impl Mic {
             pcm.fill(0.0);
         }
         let silent = [0.0; FRAME];
-        match self.frame_size {
-            FrameSize::Ms10 => {
-                self.half = None;
+        match self.half.take() {
+            Some(mut first) => {
+                if !open {
+                    ramp(&mut first, 1.0, 0.0);
+                }
+                let start = self.clock.wrapping_sub(FRAME as u32);
+                let mut buf = [0.0; PACKET];
+                buf[..FRAME].copy_from_slice(&first);
+                buf[FRAME..].copy_from_slice(&pcm);
+                self.packet_samples(&buf, start, VOICE_LAST, send);
+            }
+            None => {
+                // The last packet ended on the boundary. Fade out from where it
+                // stopped, so the end is not a click.
                 let mut tail = silent;
                 let from = pcm[FRAME - 1];
                 for (n, sample) in tail[..FRAME / 2].iter_mut().enumerate() {
                     *sample = from * (1.0 - n as f32 / (FRAME / 2) as f32);
                 }
-                self.packet_samples(&tail, self.clock, VOICE_LAST, send);
+                let mut buf = [0.0; PACKET];
+                buf[..FRAME].copy_from_slice(&tail);
+                self.packet_samples(&buf, self.clock, VOICE_LAST, send);
             }
-            FrameSize::Ms20 => match self.half.take() {
-                Some(mut first) => {
-                    if !open {
-                        ramp(&mut first, 1.0, 0.0);
-                    }
-                    let start = self.clock.wrapping_sub(FRAME as u32);
-                    let mut buf = [0.0; PACKET];
-                    buf[..FRAME].copy_from_slice(&first);
-                    buf[FRAME..].copy_from_slice(&pcm);
-                    self.packet_samples(&buf, start, VOICE_LAST, send);
-                }
-                None => {
-                    // The last packet ended on the boundary. Fade out from where it
-                    // stopped, so the end is not a click.
-                    let mut tail = silent;
-                    let from = pcm[FRAME - 1];
-                    for (n, sample) in tail[..FRAME / 2].iter_mut().enumerate() {
-                        *sample = from * (1.0 - n as f32 / (FRAME / 2) as f32);
-                    }
-                    let mut buf = [0.0; PACKET];
-                    buf[..FRAME].copy_from_slice(&tail);
-                    self.packet_samples(&buf, self.clock, VOICE_LAST, send);
-                }
-            },
         }
     }
 
@@ -763,15 +717,8 @@ mod tests {
     }
 
     #[test]
-    fn frame_size_ms10_emits_10ms_packets_and_timestamps() {
-        assert_eq!(FrameSize::Ms10.samples(), 480);
-        assert_eq!(FrameSize::Ms20.samples(), 960);
-
+    fn emits_20ms_packets_and_timestamps() {
         let mut mic = Mic::new().unwrap();
-        assert_eq!(mic.frame_size(), FrameSize::Ms20);
-        mic.set_frame_size(FrameSize::Ms10);
-        assert_eq!(mic.frame_size(), FrameSize::Ms10);
-
         let mut packets = Vec::new();
         let tone: Pcm = std::array::from_fn(|n| {
             0.12 * (n as f32 * 300.0 * std::f32::consts::TAU / RATE as f32).sin()
@@ -790,40 +737,98 @@ mod tests {
         );
 
         let voices: Vec<_> = packets.iter().map(|p| decode_voice(p).unwrap()).collect();
-        assert!(voices.len() >= 10, "got {} packets", voices.len());
+        assert!(voices.len() >= 5, "got {} packets", voices.len());
         for pair in voices.windows(2) {
             assert_eq!(pair[1].seq, pair[0].seq + 1);
-            assert_eq!(pair[1].timestamp - pair[0].timestamp, FRAME as u32);
+            assert_eq!(pair[1].timestamp - pair[0].timestamp, PACKET as u32);
         }
         assert_ne!(voices.last().unwrap().flags & VOICE_LAST, 0);
 
         let (_, sizes) = decode_all(&packets);
         assert!(
-            sizes.iter().all(|&n| n == FRAME),
+            sizes.iter().all(|&n| n == PACKET),
             "unexpected sizes: {sizes:?}"
         );
     }
 
     #[test]
-    fn frame_size_switch_clears_half_packet() {
-        let mut mic = Mic::new().unwrap();
-        let frame = [0.05f32; FRAME];
-        let mut packets = Vec::new();
-        // Enter talking and stash the first half of a 20 ms packet (no packet emitted yet).
-        mic.frame(&frame, base_how(), |p| packets.push(p));
-        assert!(packets.is_empty());
-        assert!(mic.half.is_some());
-        mic.set_frame_size(FrameSize::Ms10);
-        assert!(mic.half.is_none());
-        for _ in 0..4 {
-            mic.frame(&frame, base_how(), |p| packets.push(p));
+    fn aec3_plus_rnnoise_pipeline_balanced_and_strong() {
+        let total = RATE as usize * 5;
+        let gen_speech = |pitch: f32, phase_off: f32| -> Vec<f32> {
+            (0..total)
+                .map(|n| {
+                    let t = n as f32 / RATE as f32;
+                    let cycle = (t + phase_off).rem_euclid(1.8);
+                    let env = if cycle < 1.2 {
+                        0.45 + 0.55 * (t * 5.0 * std::f32::consts::TAU).sin().abs()
+                    } else {
+                        0.0
+                    };
+                    env * 0.12
+                        * ((t * pitch * std::f32::consts::TAU).sin()
+                            + 0.45 * (t * pitch * 2.0 * std::f32::consts::TAU).sin()
+                            + 0.25 * (t * pitch * 3.0 * std::f32::consts::TAU).sin())
+                })
+                .collect()
+        };
+        let far = gen_speech(130.0, 0.0);
+        let near = gen_speech(240.0, 0.6);
+
+        for mode in [DenoiseMode::Balanced, DenoiseMode::Strong] {
+            let mut mic = Mic::new().unwrap();
+            assert!(mic.aec_enabled());
+            let how = How {
+                open: true,
+                held: true,
+                clean: true,
+                denoise_mode: mode,
+                keep: 1.0,
+            };
+            let mut pkts = Vec::new();
+            for start in (0..total).step_by(FRAME) {
+                let f: &Pcm = far[start..start + FRAME].try_into().unwrap();
+                let c: &Pcm = near[start..start + FRAME].try_into().unwrap();
+                mic.feed_render(f);
+                let meter = mic.frame(c, how, |p| pkts.push(p));
+                assert!(meter.is_finite(), "non-finite meter for {mode:?}");
+            }
+            let (out, sizes) = decode_all(&pkts);
+            assert!(sizes.iter().all(|&n| n == PACKET));
+            assert!(out.iter().all(|s| s.is_finite()));
+            assert!(
+                peak(&out) <= 0.96,
+                "clipped output for {mode:?}: {}",
+                peak(&out)
+            );
+
+            // Frame-RMS envelope correlation ensures speech passes without pumping/dropouts.
+            let n = total.min(out.len());
+            let near_env: Vec<f32> = near[RATE as usize * 2..n].chunks(FRAME).map(rms).collect();
+            let out_env: Vec<f32> = out[RATE as usize * 2..n].chunks(FRAME).map(rms).collect();
+            let best_corr = (0..=12)
+                .map(|lag| {
+                    let len = near_env.len().min(out_env.len()).saturating_sub(lag);
+                    let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+                    for i in 0..len {
+                        let a = f64::from(near_env[i]);
+                        let b = f64::from(out_env[i + lag]);
+                        ab += a * b;
+                        aa += a * a;
+                        bb += b * b;
+                    }
+                    ab / (aa * bb).sqrt().max(1e-12)
+                })
+                .fold(0.0f64, f64::max);
+            assert!(
+                best_corr > 0.85,
+                "AEC3 + RNNoise ({mode:?}) envelope corr too low: {best_corr:.3}"
+            );
+            let out_rms = rms(&out[RATE as usize * 2..n]);
+            assert!(
+                out_rms > 0.05 && out_rms < 0.30,
+                "AEC3 + RNNoise ({mode:?}) unexpected rms: {out_rms:.4}"
+            );
         }
-        assert_eq!(packets.len(), 4);
-        let (_, sizes) = decode_all(&packets);
-        assert!(
-            sizes.iter().all(|&n| n == FRAME),
-            "unexpected sizes: {sizes:?}"
-        );
     }
 
     #[test]
@@ -906,7 +911,6 @@ mod tests {
     #[test]
     fn mic_begin_sends_at_most_before_frames_with_early_flag() {
         let mut mic = Mic::new().unwrap();
-        mic.set_frame_size(FrameSize::Ms10);
         let quiet = [0.0f32; FRAME];
         let mut packets = Vec::new();
         // Fill `recent` with 4 frames while closed to `talking` (not held, quiet).
@@ -921,13 +925,12 @@ mod tests {
             );
         }
         assert!(packets.is_empty());
-        // Trigger talking with held=true.
+        // Trigger talking with held=true: 4 x 10 ms pre-roll frames pack into 2 x 20 ms packets.
         mic.frame(&quiet, base_how(), |p| packets.push(p));
-        assert_eq!(packets.len(), BEFORE);
-        for (idx, raw) in packets.iter().enumerate() {
-            let pkt = decode_voice(raw).unwrap();
-            let expect_early = idx + 1 < BEFORE;
-            assert_eq!(pkt.flags & VOICE_EARLY != 0, expect_early);
-        }
+        assert_eq!(packets.len(), BEFORE / 2);
+        let first = decode_voice(&packets[0]).unwrap();
+        let second = decode_voice(&packets[1]).unwrap();
+        assert_ne!(first.flags & VOICE_EARLY, 0);
+        assert_eq!(second.flags & VOICE_EARLY, 0);
     }
 }

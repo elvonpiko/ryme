@@ -23,15 +23,17 @@ pub const PACKET: usize = FRAME * 2;
 const MAX_PACKET: usize = FRAME * 6;
 /// Packets remembered when measuring a speaker's network at 20 ms cadence. Ten seconds of talk.
 const HISTORY: usize = 500;
-/// Maximum packets remembered (10 s at 10 ms packets).
-const MAX_HISTORY: usize = 1000;
 /// Target active-talk duration covered by `Cushion::seen` and loss averaging.
 const HISTORY_MS: f64 = 10_000.0;
 /// What an old measurement is worth nothing after. Clocks drift.
 const STALE_MS: f64 = 30_000.0;
 /// Cushion before anything has been measured.
-const FIRST_TARGET_MS: f64 = 20.0;
-const TARGET_MS: (f64, f64) = (10.0, 400.0);
+const FIRST_TARGET_MS: f64 = 40.0;
+const TARGET_MS: (f64, f64) = (20.0, 400.0);
+/// Minimum jitter cushion floor when running over TLS/TCP fallback.
+const TCP_MIN_TARGET_MS: f64 = 35.0;
+/// Smoothing factor per 20 ms packet when shrinking target after 1.0 s of data.
+const DECAY_KEEP: f64 = 0.985;
 /// Filled-in sound before a gap becomes silence, 60 ms.
 const CONCEAL: usize = FRAME * 6;
 /// Further behind than this is skipped instead of caught up with.
@@ -68,19 +70,37 @@ struct Cushion {
     lost: f64,
     /// Active packet duration in ms, used to scale history, FEC margin, and convergence.
     packet_ms: f64,
+    /// Whether this stream rides TLS/TCP fallback rather than QUIC.
+    tcp: bool,
 }
 
 impl Cushion {
     fn new() -> Self {
         Self {
             seen: VecDeque::new(),
-            scratch: Vec::with_capacity(MAX_HISTORY),
+            scratch: Vec::with_capacity(HISTORY),
             quickest: None,
             target: FIRST_TARGET_MS,
             jitter_ms: 0.0,
             last: (f64::MIN, 0.0),
             lost: 0.0,
             packet_ms: 20.0,
+            tcp: false,
+        }
+    }
+
+    fn set_tcp(&mut self, tcp: bool) {
+        self.tcp = tcp;
+        if tcp && self.target < TCP_MIN_TARGET_MS {
+            self.target = TCP_MIN_TARGET_MS;
+        }
+    }
+
+    fn floor_ms(&self) -> f64 {
+        if self.tcp {
+            TCP_MIN_TARGET_MS
+        } else {
+            TARGET_MS.0
         }
     }
 
@@ -93,17 +113,20 @@ impl Cushion {
     /// one that was counted missing and came after all.
     ///
     /// `trip` is arrival minus the packet's end capture time. The two clocks are
-    /// unrelated, so only differences between trips mean anything; measuring to
-    /// packet end keeps 10 ms <-> 20 ms switches from looking like jitter.
+    /// unrelated, so only differences between trips mean anything.
     fn note_with(&mut self, at: f64, trip: f64, missing: i64, packet_ms: f64) {
         let packet_ms = packet_ms.clamp(FRAME as f64 / 48.0, MAX_PACKET as f64 / 48.0);
         self.packet_ms = packet_ms;
-        let window = (HISTORY_MS / packet_ms).clamp(HISTORY as f64, MAX_HISTORY as f64);
+        let window = (HISTORY_MS / packet_ms).clamp(160.0, HISTORY as f64);
         self.lost += (missing.min(5) as f64 - self.lost) / window;
         let (before, slower) = std::mem::replace(&mut self.last, (at, trip));
-        let burst_ms = (packet_ms * 0.25).clamp(2.5, 5.0);
-        // One stall delivers everything it held at once. That is one late
-        // arrival, however many packets were behind it.
+        // On TLS/TCP fallback, a retransmit releases several queued packets
+        // back-to-back; coalesce them as one stall arrival.
+        let burst_ms = if self.tcp {
+            (packet_ms * 0.4).clamp(5.0, 8.0)
+        } else {
+            (packet_ms * 0.25).clamp(2.5, 5.0)
+        };
         if at - before < burst_ms && trip < slower {
             return;
         }
@@ -134,18 +157,15 @@ impl Cushion {
         // A lost packet is rebuilt from the next one, which arrives one packet
         // duration later. That margin is worth waiting for only under loss.
         let copy = if self.lost > 0.005 { packet_ms } else { 0.0 };
-        let measured = (slow - quickest + 5.0 + copy).clamp(TARGET_MS.0, TARGET_MS.1);
-        // Converge quickly on clean networks (~400 ms); otherwise wait ~1 s before shrinking.
-        let ready = if self.lost < 0.005 {
-            (400.0 / packet_ms).round().max(1.0) as usize
-        } else {
-            (1000.0 / packet_ms).round().max(1.0) as usize
-        };
-        self.target = if self.seen.len() < ready {
-            measured.max(self.target)
-        } else {
-            measured
-        };
+        let measured = (slow - quickest + 5.0 + copy).clamp(self.floor_ms(), TARGET_MS.1);
+        // Wait at least 1.0 s of packets before shrinking, and decay smoothly
+        // so unstable ISPs never yo-yo the jitter cushion.
+        let ready = (1000.0 / packet_ms).round().max(1.0) as usize;
+        if measured >= self.target {
+            self.target = measured;
+        } else if self.seen.len() >= ready {
+            self.target = (self.target * DECAY_KEEP + measured * (1.0 - DECAY_KEEP)).max(measured);
+        }
     }
 }
 
@@ -218,6 +238,10 @@ impl Playout {
             concealed: 0,
             late: 0,
         })
+    }
+
+    pub fn set_tcp(&mut self, tcp: bool) {
+        self.cushion.set_tcp(tcp);
     }
 
     pub fn target_ms(&self) -> f64 {
@@ -530,45 +554,41 @@ impl Playout {
 
     /// Take back delay that is not needed, or add some before it runs out.
     fn adjust(&mut self, pcm: &mut Vec<f32>, last: &mut bool) {
+        let _ = last;
         self.since_shift_samples = self.since_shift_samples.saturating_add(pcm.len());
         let excess = self.excess();
         let silent = rms(pcm) < 0.004;
-        let every = if excess > 60.0 || silent {
+        let every = if excess > 80.0 || silent {
             PACKET
         } else {
             PACKET * 3
         };
-        let shorten_min = if silent { 4.0 } else { 6.0 };
+        // Avoid pitch-warbling active speech for small jitter blips; reserve
+        // active-speech time scaling for meaningful drift (>= 22 ms on QUIC,
+        // >= 25 ms on TLS/TCP fallback) while trimming pauses at >= 8 ms.
+        let shorten_min = if silent {
+            8.0
+        } else if self.cushion.tcp {
+            25.0
+        } else {
+            22.0
+        };
+        let lengthen_min = if silent {
+            -8.0
+        } else if self.cushion.tcp {
+            -20.0
+        } else {
+            -16.0
+        };
         let want_shorten = excess >= shorten_min;
-        let want_lengthen = excess <= -10.0;
+        let want_lengthen = excess <= lengthen_min;
         if (!want_shorten && !want_lengthen) || self.since_shift_samples < every {
             return;
-        }
-        // 10 ms packets are shorter than LAG.1 + OVERLAP; coalesce one contiguous
-        // queued packet only when a shift is due so low-pitch voices can be trimmed
-        // or lengthened cleanly with zero steady-state lookahead.
-        if pcm.len() < LAG.1 + OVERLAP
-            && !*last
-            && self
-                .waiting
-                .first_key_value()
-                .is_some_and(|(&seq, next)| seq == self.next && next.at == self.end)
-        {
-            if let Some((seq, next)) = self.waiting.pop_first() {
-                let n = self.decode_payload(&next.payload);
-                self.next = seq + 1;
-                self.end = next.at + n as i64;
-                self.filled = 0;
-                self.since_shift_samples = self.since_shift_samples.saturating_add(n);
-                pcm.extend_from_slice(&self.decode_buf[..n]);
-                *last = next.last;
-            }
         }
         if pcm.len() < LAG.1 + OVERLAP {
             return;
         }
-        let silent = rms(pcm) < 0.004;
-        let Some(mut lag) = pitch(pcm, silent || excess > 60.0) else {
+        let Some(mut lag) = pitch(pcm, silent || excess > 80.0) else {
             return;
         };
         if want_shorten {
@@ -715,6 +735,7 @@ fn fade(pcm: &mut [f32], rise: bool) {
 pub struct Speakers {
     all: HashMap<u32, Playout>,
     limiter: Limiter,
+    tcp: bool,
 }
 
 impl Speakers {
@@ -722,6 +743,16 @@ impl Speakers {
         Self {
             all: HashMap::new(),
             limiter: Limiter::new(),
+            tcp: false,
+        }
+    }
+
+    pub fn set_tcp(&mut self, tcp: bool) {
+        if self.tcp != tcp {
+            self.tcp = tcp;
+            for playout in self.all.values_mut() {
+                playout.set_tcp(tcp);
+            }
         }
     }
 
@@ -734,9 +765,10 @@ impl Speakers {
             return;
         };
         if let std::collections::hash_map::Entry::Vacant(slot) = self.all.entry(voice.speaker) {
-            let Some(fresh) = Playout::new(arrived) else {
+            let Some(mut fresh) = Playout::new(arrived) else {
                 return;
             };
+            fresh.set_tcp(self.tcp);
             slot.insert(fresh);
         }
         if let Some(playout) = self.all.get_mut(&voice.speaker) {
@@ -832,22 +864,59 @@ mod tests {
     }
 
     #[test]
-    fn cushion_tight_floors_and_fast_zero_loss_convergence() {
+    fn cushion_stable_defaults_conservative_decay_and_tcp_floor() {
         let mut c = Cushion::new();
         assert_eq!(c.target, FIRST_TARGET_MS);
+        // Must NOT snap down after 400 ms (20 packets).
         for i in 0..25u32 {
             c.note(i as f64 * 20.0, 30.0, 0);
         }
+        assert_eq!(
+            c.target, FIRST_TARGET_MS,
+            "cushion shrank before 1.0 s of clean packets: {}",
+            c.target
+        );
+        // After 1.0 s (50 packets), shrinks smoothly rather than snapping straight to 20 ms.
+        for i in 25..55u32 {
+            c.note(i as f64 * 20.0, 30.0, 0);
+        }
         assert!(
-            c.target <= TARGET_MS.0 + 0.5,
-            "expected tight floor <= 10.5 ms, got {}",
+            c.target > TARGET_MS.0 && c.target < FIRST_TARGET_MS,
+            "expected smooth decay between 20 and 40 ms, got {}",
+            c.target
+        );
+        for i in 55..400u32 {
+            c.note(i as f64 * 20.0, 30.0, 0);
+        }
+        assert!(
+            (c.target - TARGET_MS.0).abs() < 0.5,
+            "expected settled QUIC floor ~20 ms, got {}",
             c.target
         );
         assert_eq!(c.jitter_ms, 0.0);
 
-        // With packet loss above threshold, FEC margin (+20 ms) applies and shrinking waits 50 packets.
+        // TCP fallback enforces minimum 35 ms floor and tolerates retransmit bursts.
+        let mut tcp = Cushion::new();
+        tcp.set_tcp(true);
+        assert_eq!(tcp.target, FIRST_TARGET_MS);
+        for i in 0..400u32 {
+            tcp.note(i as f64 * 20.0, 30.0, 0);
+        }
+        assert!(
+            tcp.target >= TCP_MIN_TARGET_MS && tcp.target <= TCP_MIN_TARGET_MS + 0.5,
+            "expected TCP floor ~35 ms, got {}",
+            tcp.target
+        );
+        // Two packets delivered 6 ms apart (retransmit burst) coalesce on TCP.
+        let mut tcp_burst = Cushion::new();
+        tcp_burst.set_tcp(true);
+        tcp_burst.note_with(0.0, 20.0, 0, 20.0);
+        tcp_burst.note_with(6.0, 10.0, 0, 20.0);
+        assert_eq!(tcp_burst.seen.len(), 1);
+
+        // With packet loss above threshold, FEC margin (+20 ms) applies.
         let mut lossy = Cushion::new();
-        for i in 0..30u32 {
+        for i in 0..60u32 {
             lossy.note(i as f64 * 20.0, 30.0, 1);
         }
         assert!(
@@ -1041,222 +1110,36 @@ mod tests {
     }
 
     #[test]
-    fn cushion_scales_margin_convergence_and_burst_filter_for_10ms_and_20ms() {
-        // Clean convergence is ~400 ms (40 packets at 10 ms, 20 packets at 20 ms).
-        let mut clean10 = Cushion::new();
-        for i in 0..25u32 {
-            clean10.note_with(i as f64 * 10.0, 15.0, 0, 10.0);
+    fn adjust_ignores_small_blips_on_active_speech() {
+        let mut enc = make_encoder();
+        let begin = Instant::now();
+        let mut playout = Playout::new(begin).unwrap();
+        let pkt = encode_packet(&mut enc, 0, 0, 0, 0, PACKET);
+        let mut pcm = vec![0.0f32; PACKET];
+        let _ = playout.decoder.decode_float(&pkt.payload, &mut pcm, false);
+        assert!(rms(&pcm) > 0.05);
+        // Simulate 12 ms excess above target on active speech — must NOT time-scale.
+        playout.cushion.target = 40.0;
+        for _ in 0..10 {
+            playout.behind.push_back(52.0);
         }
-        assert_eq!(clean10.target, FIRST_TARGET_MS);
-        for i in 25..45u32 {
-            clean10.note_with(i as f64 * 10.0, 15.0, 0, 10.0);
-        }
-        assert!(
-            (clean10.target - TARGET_MS.0).abs() < 0.01,
-            "10 ms clean target should converge to floor, got {}",
-            clean10.target
+        playout.since_shift_samples = PACKET * 5;
+        let orig_len = pcm.len();
+        let mut last = false;
+        playout.adjust(&mut pcm, &mut last);
+        assert_eq!(
+            pcm.len(),
+            orig_len,
+            "active speech should not be time-scaled for a 12 ms blip"
         );
+    }
 
-        // Lossy convergence is ~1 s (100 packets at 10 ms, 50 at 20 ms) and FEC margin scales.
-        let mut lossy10 = Cushion::new();
-        for i in 0..60u32 {
-            lossy10.note_with(i as f64 * 10.0, 30.0, 1, 10.0);
-        }
-        assert!(
-            lossy10.target >= FIRST_TARGET_MS,
-            "10 ms lossy should wait 1 s before shrinking, got {}",
-            lossy10.target
-        );
-        for i in 60..110u32 {
-            lossy10.note_with(i as f64 * 10.0, 30.0, 1, 10.0);
-        }
-        let mut lossy20 = Cushion::new();
-        for i in 0..60u32 {
-            lossy20.note_with(i as f64 * 20.0, 30.0, 1, 20.0);
-        }
-        assert!(
-            (lossy10.target - 15.0).abs() < 0.01,
-            "expected 10 ms FEC target 15.0 ms, got {}",
-            lossy10.target
-        );
-        assert!(
-            (lossy20.target - 25.0).abs() < 0.01,
-            "expected 20 ms FEC target 25.0 ms, got {}",
-            lossy20.target
-        );
-        assert!(lossy10.target < lossy20.target);
-
-        // Burst filter scales with packet duration (2.5 ms at 10 ms vs 5.0 ms at 20 ms).
-        let mut burst10 = Cushion::new();
-        burst10.note_with(0.0, 20.0, 0, 10.0);
-        burst10.note_with(3.0, 10.0, 0, 10.0);
-        assert_eq!(burst10.seen.len(), 2);
-        assert_eq!(burst10.quickest, Some(10.0));
-
-        let mut burst20 = Cushion::new();
-        burst20.note_with(0.0, 20.0, 0, 20.0);
-        burst20.note_with(3.0, 10.0, 0, 20.0);
-        assert_eq!(burst20.seen.len(), 1);
-        assert_eq!(burst20.quickest, Some(20.0));
-
-        // History window holds 10 s of talk at both cadences (1000 @ 10 ms, 500 @ 20 ms).
-        let mut hist10 = Cushion::new();
+    #[test]
+    fn playout_history_window_stays_bounded_at_20ms() {
         let mut hist20 = Cushion::new();
         for i in 0..1_200u32 {
-            hist10.note_with(i as f64 * 10.0, 10.0, 0, 10.0);
             hist20.note_with(i as f64 * 20.0, 10.0, 0, 20.0);
         }
-        assert_eq!(hist10.seen.len(), MAX_HISTORY);
         assert_eq!(hist20.seen.len(), HISTORY);
-    }
-
-    #[test]
-    fn playout_10ms_adjust_trims_excess_latency() {
-        let mut enc = make_encoder();
-        let begin = Instant::now();
-        let mut playout = Playout::new(begin).unwrap();
-        let count = 120usize;
-        let mut events = Vec::with_capacity(count);
-        for seq in 0..count {
-            let flags = if seq + 1 == count { VOICE_LAST } else { 0 };
-            let pkt = encode_packet(&mut enc, 0, seq as u32, (seq * FRAME) as u32, flags, FRAME);
-            let arrive_ms = (seq + 1) as f64 * 10.0 + 1.0;
-            events.push((arrive_ms, pkt));
-        }
-
-        let mut idx = 0usize;
-        let mut initial_behind = None;
-        let mut settled_behind = None;
-        for ms in (0..=1_350u64).step_by(10) {
-            let now = begin + Duration::from_millis(ms);
-            while idx < events.len() && events[idx].0 <= ms as f64 {
-                let arrived = begin + Duration::from_secs_f64(events[idx].0 / 1000.0);
-                playout.push(arrived, events[idx].1.clone());
-                idx += 1;
-            }
-            // Hold off initial pulls until 60 ms so ~49 ms of excess accumulates.
-            if ms < 60 {
-                continue;
-            }
-            let mut out = [0.0f32; FRAME];
-            if playout.pull(now, &mut out) && matches!(playout.say, Say::Talking) {
-                if let Some(&b) = playout.behind.back() {
-                    if initial_behind.is_none() {
-                        initial_behind = Some(b);
-                    }
-                    if ms == 1_100 {
-                        settled_behind = Some(b);
-                    }
-                }
-            }
-        }
-        let initial = initial_behind.expect("missing initial behind sample");
-        let settled = settled_behind.expect("missing settled behind sample");
-        assert!(
-            initial > 45.0,
-            "expected initial excess > 45 ms, got {initial}"
-        );
-        assert!(
-            settled < 18.0,
-            "10 ms adjust() failed to trim excess: {initial:.1} ms -> {settled:.1} ms"
-        );
-        assert_eq!(playout.concealed, 0);
-        assert_eq!(playout.late, 0);
-    }
-
-    #[test]
-    fn multi_phrase_clean_lan_zero_concealed_and_10ms_beats_20ms() {
-        let run_lan = |dur: usize| -> (f64, u64, u64) {
-            let mut enc = make_encoder();
-            let begin = Instant::now();
-            let mut playout = Playout::new(begin).unwrap();
-            let mut events = Vec::new();
-            let mut seq = 0u32;
-            let pre_packets = (FRAME * 4) / dur;
-            for phrase in 0..5u64 {
-                let base_ms = 400 + phrase * 2_200;
-                // Four 10 ms pre-roll frames sent together at phrase onset.
-                for p in 0..pre_packets {
-                    let ts_ms = base_ms + (p * dur / 48) as u64;
-                    let flags = if p + 1 < pre_packets { VOICE_EARLY } else { 0 };
-                    let pkt = encode_packet(&mut enc, 0, seq, (ts_ms * 48) as u32, flags, dur);
-                    events.push((base_ms as f64 + 40.0 + 1.0, pkt));
-                    seq += 1;
-                }
-                let dur_ms = (dur / 48) as u64;
-                let mut offset = 40u64;
-                while offset < 1_600 {
-                    let ts_ms = base_ms + offset;
-                    let pkt = encode_packet(&mut enc, 0, seq, (ts_ms * 48) as u32, 0, dur);
-                    events.push((ts_ms as f64 + dur_ms as f64 + 1.0, pkt));
-                    seq += 1;
-                    offset += dur_ms;
-                }
-                let end_ms = base_ms + 1_600;
-                let last = encode_packet(&mut enc, 0, seq, (end_ms * 48) as u32, VOICE_LAST, dur);
-                events.push((end_ms as f64 + dur_ms as f64 + 1.0, last));
-                seq += 1;
-            }
-            events.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-            let mut idx = 0usize;
-            let mut lags = Vec::new();
-            for ms in (0..=11_500u64).step_by(10) {
-                let now = begin + Duration::from_millis(ms);
-                while idx < events.len() && events[idx].0 <= ms as f64 {
-                    let arrived = begin + Duration::from_secs_f64(events[idx].0 / 1000.0);
-                    playout.push(arrived, events[idx].1.clone());
-                    idx += 1;
-                }
-                let mut out = [0.0f32; FRAME];
-                if playout.pull(now, &mut out) && matches!(playout.say, Say::Talking) {
-                    let played_ms =
-                        (playout.end - playout.pcm.len() as i64 - FRAME as i64) as f64 / 48.0;
-                    lags.push(ms as f64 - played_ms);
-                }
-            }
-            lags.sort_by(f64::total_cmp);
-            assert!(!lags.is_empty());
-            (lags[lags.len() / 2], playout.concealed, playout.late)
-        };
-
-        let (p50_10, concealed_10, late_10) = run_lan(FRAME);
-        let (p50_20, concealed_20, late_20) = run_lan(PACKET);
-        assert_eq!(concealed_10, 0, "10 ms clean LAN should have 0 concealed");
-        assert_eq!(concealed_20, 0, "20 ms clean LAN should have 0 concealed");
-        assert_eq!(late_10, 0);
-        assert_eq!(late_20, 0);
-        assert!(
-            p50_10 < p50_20,
-            "10 ms p50 ({p50_10:.1} ms) must be lower than 20 ms p50 ({p50_20:.1} ms)"
-        );
-    }
-
-    #[test]
-    fn interop_ms20_ms10_switch_keeps_zero_fake_jitter() {
-        let mut enc = make_encoder();
-        let begin = Instant::now();
-        let mut playout = Playout::new(begin).unwrap();
-        let mut seq = 0u32;
-        let mut ts = 0u32;
-        for (dur, count) in [(PACKET, 30), (FRAME, 60), (PACKET, 30)] {
-            for _ in 0..count {
-                let pkt = encode_packet(&mut enc, 0, seq, ts, 0, dur);
-                let arrived = begin + Duration::from_millis((ts as u64 + dur as u64) / 48 + 1);
-                playout.push(arrived, pkt);
-                seq += 1;
-                ts += dur as u32;
-            }
-        }
-        assert!(
-            playout.jitter_ms() < 0.01,
-            "expected zero fake jitter across Ms20<->Ms10 switch, got {}",
-            playout.jitter_ms()
-        );
-        assert!(
-            (playout.target_ms() - TARGET_MS.0).abs() < 0.01,
-            "expected target floor 10.0 ms, got {}",
-            playout.target_ms()
-        );
     }
 }

@@ -419,7 +419,7 @@ pub async fn run(conn: quinn::Connection, world: Arc<Mutex<World>>) {
         voice: voice_tx,
         close: close_tx,
     };
-    let control_task = tokio::spawn(write_control(send, control_rx, fail_tx.clone()));
+    let mut control_task = tokio::spawn(write_control(send, control_rx, fail_tx.clone()));
     let voice_task = tokio::spawn(write_datagrams(conn.clone(), voice_rx, fail_tx));
     let routes = world.lock().expect("hub").voice_routes();
 
@@ -440,7 +440,7 @@ pub async fn run(conn: quinn::Connection, world: Arc<Mutex<World>>) {
                 match read {
                     Ok(Some(n)) if n > 0 => {
                         buf.extend_from_slice(&tmp[..n]);
-                        if buf.len() > ryme_proto::MAX_FRAME {
+                        if buf.len() > ryme_proto::MAX_FRAME + 4 {
                             break;
                         }
                         match drain_frames(&mut buf, &world, &mut user_id, &pipes, &mut pace, None)
@@ -484,7 +484,12 @@ pub async fn run(conn: quinn::Connection, world: Arc<Mutex<World>>) {
     }
     drop(pipes);
     if flush_control {
-        let _ = tokio::time::timeout(Duration::from_millis(400), control_task).await;
+        if tokio::time::timeout(Duration::from_millis(400), &mut control_task)
+            .await
+            .is_err()
+        {
+            control_task.abort();
+        }
         // Give the peer a moment to receive the finished control stream
         // (version Reject or logout Left) before APPLICATION_CLOSE tears down QUIC.
         tokio::select! {
@@ -670,7 +675,7 @@ where
         close: close_tx,
     };
     let (pong_tx, pong_rx) = watch::channel(None::<u64>);
-    let writer = tokio::spawn(write_tcp(write, control_rx, voice_rx, fail_tx, pong_rx));
+    let mut writer = tokio::spawn(write_tcp(write, control_rx, voice_rx, fail_tx, pong_rx));
     let routes = world.lock().expect("hub").voice_routes();
 
     let admitted = tokio::time::Instant::now() + ADMIT_WAIT;
@@ -722,7 +727,12 @@ where
     }
     drop(pipes);
     if flush_control {
-        let _ = tokio::time::timeout(Duration::from_millis(400), writer).await;
+        if tokio::time::timeout(Duration::from_millis(400), &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
     } else {
         writer.abort();
     }
@@ -1073,7 +1083,7 @@ pub(crate) async fn listen_host(addr: SocketAddr, key: [u8; 32], world: Arc<Mute
             let reply = apply_host(text, &world);
             let mut bytes = reply.into_bytes();
             bytes.push(b'\n');
-            let _ = sock.write_all(&bytes).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), sock.write_all(&bytes)).await;
         });
     }
 }

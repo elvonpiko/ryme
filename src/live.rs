@@ -173,7 +173,6 @@ struct Slot {
     denoise: bool,
     denoise_mode: u8,
     aec: bool,
-    low_latency: bool,
     minimize_to_tray: bool,
     has_tray: bool,
     closing: bool,
@@ -396,7 +395,6 @@ fn save_audio_pref(guard: &Slot) {
         speakerphone: guard.speakerphone,
         aec: guard.aec,
         denoise_mode: guard.denoise_mode,
-        low_latency: guard.low_latency,
         minimize_to_tray: guard.minimize_to_tray,
     });
 }
@@ -409,7 +407,6 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
     ui.set_aec_on(audio.aec);
     ui.set_denoise_mode(audio.denoise_mode as i32);
     ui.set_denoise(audio.denoise_mode != 0);
-    ui.set_low_latency(audio.low_latency);
     ui.set_minimize_to_tray(audio.minimize_to_tray);
     ui.set_input_name(short_device(&audio.input, true).into());
     ui.set_output_name(short_device(&audio.output, false).into());
@@ -430,7 +427,6 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
         denoise: audio.denoise_mode != 0,
         denoise_mode: audio.denoise_mode,
         aec: audio.aec,
-        low_latency: audio.low_latency,
         minimize_to_tray: audio.minimize_to_tray,
         has_tray: false,
         closing: false,
@@ -731,21 +727,6 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
             guard.aec = on;
             if let Some(ear) = guard.ear.as_ref() {
                 ear.set_aec(on);
-            }
-            save_audio_pref(&guard);
-        }
-    });
-
-    ui.on_set_low_latency({
-        let slot = slot.clone();
-        move |on| {
-            let mut guard = slot.lock().unwrap();
-            if guard.low_latency == on {
-                return;
-            }
-            guard.low_latency = on;
-            if let Some(ear) = guard.ear.as_ref() {
-                ear.set_low_latency(on);
             }
             save_audio_pref(&guard);
         }
@@ -1520,6 +1501,7 @@ fn begin(
                     },
                     &input,
                     &output,
+                    live.tcp,
                 );
                 let (mic, speakers) = (ear.mic, ear.speakers);
                 {
@@ -1530,7 +1512,7 @@ fn begin(
                     ear.set_ptt(guard.ptt);
                     ear.set_denoise_mode(denoise_mode_from_u8(guard.denoise_mode));
                     ear.set_aec(guard.aec);
-                    ear.set_low_latency(guard.low_latency);
+                    ear.set_tcp(guard.tcp);
                     ear.set_speakerphone(guard.speakerphone);
                     ear.set_muted(guard.muted);
                     ear.set_deaf(guard.deaf);
@@ -1725,6 +1707,7 @@ fn begin(
                                 guard.resume_secret = *resume;
                                 if let Some(ear) = guard.ear.as_ref() {
                                     ear.set_me(*user_id);
+                                    ear.set_tcp(false);
                                 }
                                 let link = guard.link.clone();
                                 let muted = guard.muted;

@@ -34,7 +34,7 @@
 | **Server binary** | `3.0 MB` stripped (`3,053,760 B`, Linux `x86_64`), single Rust binary, zero DB |
 | **Server idle RAM** | `5.3 MiB` live `VmRSS` (`5,420 KiB`, bound on UDP+TCP, 4 workers) |
 | **Client** | Native Rust + Slint (`22 MB` stripped Linux `x86_64`), no Electron |
-| **Audio** | 48 kHz Opus (`10 ms` / `20 ms`), built-in AEC, on-device RNNoise (`Off` / `Balanced` / `Strong`) |
+| **Audio** | 48 kHz Opus (`20 ms`), pure-Rust WebRTC AEC3 (`sonora-aec3`), continuous on-device RNNoise (`Off` / `Balanced` / `Strong`) |
 | **Transport** | QUIC datagrams (UDP `1542`) + TLS 1.3 TCP fallback after 300 ms · 14 B voice header · DSCP EF |
 | **Compatibility** | Wire protocol v2 (decoupled from app patch/UI releases) |
 | **Platforms** | Client: Windows 10+ (x64), macOS 12+ (arm64 / Intel), Linux x86_64. Server: Linux `x86_64`, `aarch64`, `armv7` & Docker |

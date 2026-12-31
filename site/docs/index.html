@@ -67,8 +67,8 @@
       <p class="lede">TL;DR: One Rust server binary, one native Slint client, one invite link—no accounts, no DB, no Electron.</p>
       <h2>What it is</h2>
       <ul>
-        <li>48 kHz Opus voice (10 ms or 20 ms frames); server forwards bytes without decoding.</li>
-        <li>Local acoustic echo cancellation and RNNoise (<code>Off</code> / <code>Balanced</code> / <code>Strong</code>).</li>
+        <li>48 kHz Opus voice (20 ms frames); server forwards bytes without decoding.</li>
+        <li>Local WebRTC AEC3 echo cancellation and continuous RNNoise (<code>Off</code> / <code>Balanced</code> / <code>Strong</code>).</li>
         <li>QUIC datagrams on UDP 1542; TLS 1.3 TCP fallback on port 1542 after 300 ms.</li>
         <li>Invite fragment pins the server cert; server-terminated TLS 1.3, not E2EE.</li>
         <li>Wire protocol v2 stays compatible across patch and UI releases.</li>
@@ -105,7 +105,7 @@ docker compose logs ryme</code></pre>
         </a>
         <a class="mini-card" href="/docs/architecture">
           <strong>Architecture</strong>
-          <span>PBFDAF AEC, RNNoise, 14 B wire header, and lock-free fanout.</span>
+          <span>WebRTC AEC3, RNNoise, 14 B wire header, and lock-free fanout.</span>
         </a>
       </div>
       <p class="fine" style="margin-top:24px;">Font: Space Grotesk (<a href="/fonts/SpaceGrotesk-OFL.txt">OFL</a>). Bundled codec: Opus 1.3.1.</p>

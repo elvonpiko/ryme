@@ -221,7 +221,6 @@ fn main() {
     ui.set_aec_on(true);
     ui.set_denoise(true);
     ui.set_denoise_mode(1);
-    ui.set_low_latency(false);
     ui.set_minimize_to_tray(true);
     ui.set_speakerphone(false);
     ui.set_input_name(SharedString::from("Studio USB Mic"));
@@ -253,7 +252,8 @@ fn main() {
                 ui.set_joined(-1);
                 ui.set_joining(false);
                 ui.set_chat_dot(false);
-                ui.set_low_latency(false);
+                ui.set_denoise_mode(1);
+                ui.set_aec_on(true);
                 scrolled_settings = false;
                 scroll_steps_done = 0;
             }
@@ -329,14 +329,14 @@ fn main() {
                     },
                     Line {
                         author: SharedString::from("Jonas"),
-                        body: SharedString::from("10 ms mode feels instant."),
+                        body: SharedString::from("Audio is rock solid."),
                         mine: true,
                         link: SharedString::new(),
                     },
                 ])));
             }
         }
-        // --- Scene 4 (8.0s .. 10.5s): Settings (AEC, RNNoise, 10 ms) + seamless loop ---
+        // --- Scene 4 (8.0s .. 10.5s): Settings (RNNoise, WebRTC AEC3) + seamless loop ---
         else {
             if frame == 192 {
                 ui.set_panel(3);
@@ -347,8 +347,8 @@ fn main() {
             // Gently pulse mic meter inside Settings.
             ui.set_mic_level(0.28 + 0.25 * ((t * 10.0).sin().abs()));
 
-            // Smoothly scroll the Settings Flickable down so Noise suppression,
-            // Echo cancellation, and Ultra-low latency (10 ms) fill the card.
+            // Smoothly scroll the Settings Flickable down so Noise suppression
+            // and Echo cancellation (WebRTC AEC3) fill the card.
             if (198..210).contains(&frame) && scroll_steps_done < 12 {
                 let pos = LogicalPosition::new(192.0, 170.0);
                 window.dispatch_event(WindowEvent::PointerMoved { position: pos });
@@ -363,7 +363,7 @@ fn main() {
             let _ = scrolled_settings;
 
             if frame == 220 {
-                ui.set_low_latency(true);
+                ui.set_denoise_mode(2);
             }
             if frame == 240 {
                 // Slide Join screen back up smoothly so frame 251 meets frame 0.

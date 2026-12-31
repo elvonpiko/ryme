@@ -5,20 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0c0e">
 <title>Desktop clients — Ryme</title>
-<meta name="description" content="Download the native Ryme voice chat client for Windows, macOS, and Linux. Built in Rust and Slint with echo cancellation, RNNoise, and 10 ms Opus.">
+<meta name="description" content="Download the native Ryme voice chat client for Windows, macOS, and Linux. Built in Rust and Slint with WebRTC AEC3, RNNoise, and 20 ms Opus.">
 <link rel="canonical" href="https://ryme.chat/docs/clients">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Ryme">
 <meta property="og:url" content="https://ryme.chat/docs/clients">
 <meta property="og:title" content="Desktop clients — Ryme">
-<meta property="og:description" content="Download the native Ryme voice chat client for Windows, macOS, and Linux. Built in Rust and Slint with echo cancellation, RNNoise, and 10 ms Opus.">
+<meta property="og:description" content="Download the native Ryme voice chat client for Windows, macOS, and Linux. Built in Rust and Slint with WebRTC AEC3, RNNoise, and 20 ms Opus.">
 <meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Ryme, minimal self-hosted voice chat in Rust">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Desktop clients — Ryme">
-<meta name="twitter:description" content="Download the native Ryme voice chat client for Windows, macOS, and Linux. Built in Rust and Slint with echo cancellation, RNNoise, and 10 ms Opus.">
+<meta name="twitter:description" content="Download the native Ryme voice chat client for Windows, macOS, and Linux. Built in Rust and Slint with WebRTC AEC3, RNNoise, and 20 ms Opus.">
 <meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
 <meta name="twitter:image:alt" content="Ryme, minimal self-hosted voice chat in Rust">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -107,9 +107,9 @@ sudo pacman -U ryme-x86_64.pkg.tar.zst</code></pre>
 
       <h2>Settings &amp; controls</h2>
       <ul>
-        <li><strong>Echo cancellation:</strong> on by default; toggle off for studio/headset setups.</li>
-        <li><strong>Noise suppression:</strong> local RNNoise with <code>Off</code>, <code>Balanced</code>, and <code>Strong</code>.</li>
-        <li><strong>Ultra-low latency (10 ms):</strong> switches Opus frames between 20 ms and 10 ms.</li>
+        <li><strong>Echo cancellation:</strong> pure-Rust WebRTC AEC3, on by default; toggle off for studio/headset setups.</li>
+        <li><strong>Noise suppression:</strong> continuous local RNNoise with <code>Off</code>, <code>Balanced</code>, and <code>Strong</code>.</li>
+        <li><strong>Audio:</strong> 48 kHz Opus in 20 ms frames with an adaptive jitter cushion and Opus PLC on loss.</li>
         <li><strong>Live telemetry:</strong> <code>QUIC</code> / <code>TLS</code> badge plus RTT, jitter, and loss in Settings.</li>
         <li><strong>Push to talk:</strong> single key (<code>V</code> default). Global on Windows; focused on macOS/Linux (Wayland often restricts global keys).</li>
         <li><strong>Close &amp; quit:</strong> minimizes to tray during a call if <strong>Minimize to tray on close</strong> is on; otherwise quits cleanly (or use <strong>Quit Ryme</strong>).</li>

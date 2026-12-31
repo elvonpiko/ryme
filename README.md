@@ -2,60 +2,103 @@
   <img src="ui/icon.svg" alt="ryme" width="104">
 </p>
 
-# ryme
+<h1 align="center">ryme</h1>
 
-Self-hosted voice chat for small groups. One person runs the server. Everyone else installs the client and opens the invite.
+<p align="center">
+  Lightweight self-hosted voice chat alternative to Mumble and TeamSpeak, written in Rust.<br>
+  One server binary. One invite link. No accounts, no certificate wizard, no Electron.
+</p>
 
-[ryme.chat](https://ryme.chat)
+<p align="center">
+  <a href="https://github.com/elvonpiko/ryme/actions/workflows/ci.yml"><img src="https://github.com/elvonpiko/ryme/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/elvonpiko/ryme/releases/latest"><img src="https://img.shields.io/github/v/release/elvonpiko/ryme" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-D9F078" alt="MIT License"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.92%2B-orange" alt="Rust 1.92+"></a>
+</p>
+
+<p align="center">
+  <a href="https://ryme.chat">ryme.chat</a> ·
+  <a href="https://ryme.chat/compare">Compare</a> ·
+  <a href="https://ryme.chat/docs/raspberry-pi">Raspberry Pi Guide</a> ·
+  <a href="https://ryme.chat/docs/architecture">Architecture</a>
+</p>
 
 <p align="center">
   <img src="site/app.png" alt="Ryme after connecting, showing Room 1 and Room 2" width="384">
 </p>
 
-0.1.51 is this release. The client offers an update when the tag matches. This is an early beta.
+## Highlights
 
-## Where this is
+| Area | What Ryme ships |
+| --- | --- |
+| **Audio codec & latency** | 48 kHz Opus (`10 ms` ultra-low-latency / `20 ms` standard), lock-free `rtrb` rings, adaptive jitter cushion (`10 ms` floor) |
+| **Echo cancellation** | Pure-Rust PBFDAF acoustic echo cancellation with double-talk detection and residual echo suppression |
+| **Noise suppression** | Continuous on-device RNNoise (`Off` / `Balanced` / `Strong`) |
+| **Transport & QoS** | QUIC datagrams on UDP 1542, automatic TLS 1.3 TCP fallback on the same port after 300 ms, DSCP EF QoS marking |
+| **Server architecture** | Single Rust binary, zero database, lock-free `RwLock<Arc<[Recipient]>>` voice fanout, configurable `RYME_WORKERS` |
+| **Compatibility** | Decoupled wire protocol v2—clients and servers stay compatible across patch and UI releases |
+| **Onboarding** | Certificate-pinned `https://ryme.chat/#…` invite links (fragment never leaves the browser), no accounts |
+| **Platforms** | Desktop clients: Windows 10+ (x64), macOS 12+ (arm64 / Intel), Linux x86_64 (Debian / Arch). Server: Linux `x86_64`, `aarch64`, `armv7` (Raspberry Pi Zero 2W, Pi 4, Pi 5) & Docker |
 
-Admission is checked, the microphone starts in a known state, and the limits below are written down. Headset unplug, Bluetooth, sleep and wake, and a clean-machine install still need a person at the machine.
+Release **0.1.51**. See [ryme.chat/compare](https://ryme.chat/compare) for an honest comparison against Mumble, TeamSpeak, and Discord.
 
-## Privacy
+## Quick start — Server
 
-The connection is encrypted to the server. The server ends that encryption and forwards the encoded audio. People in the room are not end-to-end encrypted to each other. The server does not mix or record the call. It logs startup, each admitted name and card, and connection failures to stderr. A systemd unit keeps those lines in the journal. Ryme does not rotate or expire them.
-
-The card is the 16 hex digits on that admitted line. The client supplies it. It is this install's id for this server. It is not a cryptographic identity. `--ban` uses that card.
-
-The invite pins the server and carries a separate admission token. `--new-invite` retires that token and leaves the certificate in place. People already connected stay. `--drop <id>` disconnects one session. `--lock` refuses new people; someone already in can reconnect, and `--unlock` opens the room. `--ban <card>` refuses that card until `--unban`. Those commands run on the machine that has the server's data directory. The host key stays there. Everyone with the invite is equal. There are no roles.
-
-## Known limits
-
-- Push-to-talk is one letter, V unless you choose another. Windows can see that key in other applications. macOS and a focused Linux window see it while Ryme is focused. Linux also reads the keyboard device when the session allows it. Wayland often does not. If the key cannot be read, push-to-talk stays closed.
-- Soften noise removes fans, keyboards and hiss with RNNoise, a small neural network that runs on your computer.
-- The client and the server have to be the same version. A mismatch is refused when joining, and says so.
-- Phones and tablets are not supported.
-- Headset unplug, sleep and wake, and upgrading a running app need a machine. Automated tests cover admission, a muted microphone, and a slow receiver.
-
-## Security
-
-See [SECURITY.md](SECURITY.md). The license is MIT. See [LICENSE](LICENSE). Distributed client builds use Slint under the royalty-free desktop license, with attribution. Third-party notices are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-
-## Server
-
-Written in Rust. On Linux, including a Raspberry Pi.
-
-The short start is the image [ghcr.io/elvonpiko/ryme-server](https://github.com/elvonpiko/ryme/pkgs/container/ryme-server), tagged with the release. Or install the binary and run it. Without `sudo`, the installer puts `ryme-server` in `~/.local/bin`:
+Install the Ed25519-verified binary on Linux (including Raspberry Pi Zero 2W, Pi 4, and Pi 5). Without `sudo`, it installs to `~/.local/bin`:
 
 ```sh
 curl -fsSL https://ryme.chat/install | sh
 ```
 
-`RYME_PUBLIC` is the one host friends use: the public IP, or a domain that points at it. The server listens on UDP and TCP 1542 and prints `https://ryme.chat/#that-host/…`. The client tries QUIC first. After a moment it also tries TLS on the same TCP port. If TCP connects first, the call starts there and QUIC is still tried. Voice moves only after a datagram comes back. Speech that arrives too late is skipped instead of played late. The setup, the firewall, and a home router are on [ryme.chat](https://ryme.chat/docs/docker).
+Or run via Docker ([ghcr.io/elvonpiko/ryme-server](https://github.com/elvonpiko/ryme/pkgs/container/ryme-server)):
 
-## Clients
+```sh
+mkdir ryme && cd ryme
+curl -fsSL https://ryme.chat/compose.yaml -o compose.yaml
+printf 'RYME_PUBLIC=203.0.113.4:1542\n' > .env
+docker compose up -d
+docker compose logs ryme
+```
 
-The [latest release](https://github.com/elvonpiko/ryme/releases/latest) has a Windows setup, a Mac disk image, a Debian package, and an Arch package. ryme.chat offers the one for this computer.
+Open **UDP and TCP 1542** on your firewall and router. The server prints one `https://ryme.chat/#<host>/…` invite. Full guides: [Raspberry Pi](https://ryme.chat/docs/raspberry-pi) · [Server](https://ryme.chat/docs/server) · [Docker & playit](https://ryme.chat/docs/docker) · [Network](https://ryme.chat/docs/reach).
 
-## Contributing
+### Benchmarking on your own hardware
 
-Issues and pull requests are welcome. Keep a change small. See [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [CHANGELOG.md](CHANGELOG.md). Building needs Rust 1.92 or later. Linux also needs `libfontconfig1-dev libxkbcommon-dev libxcb1-dev libasound2-dev`, a C compiler, and CMake, or `OPUS_LIB_DIR` for a system libopus.
+Measure real `VmRSS` and multi-thread CPU% (idle, 10 speakers, 25 speakers) with the repo harness:
 
-The window is `ui/app.slint`. The server is the `ryme-server` crate. `cargo test -p ryme-proto -p ryme-server` checks the protocol and the server. `cargo test -p ryme` checks the client. Set `RYME_SOUND=1` to also open the default sound device.
+```sh
+cargo build --release --manifest-path bench/load/Cargo.toml
+./bench/measure.sh 'ryme://127.0.0.1:1542/<86-char-token>'
+```
+
+## Quick start — Desktop client
+
+Download the installer for your OS from [ryme.chat](https://ryme.chat/#clients) or the [latest release](https://github.com/elvonpiko/ryme/releases/latest) (Windows `.exe`, macOS arm64/Intel `.dmg`, Linux `.deb` / `.pkg.tar.zst`).
+
+## Privacy & moderation
+
+- **Server-terminated TLS 1.3 (not E2EE):** Connections are encrypted between each client and your server using the certificate pinned in the invite link. The server validates the 14-byte header, stamps the speaker ID, and forwards encoded Opus without decoding or recording. Participants are not end-to-end encrypted to each other.
+- **Minimal state:** No accounts and no persistent chat history (chat stays in memory only while someone is in the room). Logs go to stderr (`journalctl -u ryme-server` under systemd) with startup info, admitted names/cards, and connection failures.
+- **Host controls** (run locally against `RYME_DATA`): `--new-invite` / `--rotate` (retires old link, keeps connected users), `--lock` / `--unlock`, `--drop <id>`, `--ban <card>` / `--unban <card>`, `--status`. A card is a client-supplied per-server ID, not a cryptographic identity.
+
+## Known limits
+
+- Desktop only: phones, tablets, and web browsers are not supported.
+- Voice and ephemeral room chat only (no video, screen share, or role/ACL trees).
+- Push-to-talk uses a single key (`V` by default). Windows hooks it globally; macOS sees it while focused; Linux reads the keyboard device when permitted (Wayland often restricts global input).
+- Headset unplug, Bluetooth transitions, sleep/wake, and clean-machine installs benefit from continued testing on real hardware.
+
+## Building from source
+
+Requires **Rust 1.92+**. On Linux, also install `libfontconfig1-dev libxkbcommon-dev libxcb1-dev libasound2-dev`, a C compiler, and CMake (or set `OPUS_LIB_DIR` for system libopus). Distro packagers can disable self-update with `--features no-self-update`.
+
+```sh
+cargo test -p ryme-proto -p ryme-server
+cargo test -p ryme
+```
+
+Set `RYME_SOUND=1` to include the default audio device in client tests. UI lives in `ui/app.slint`; server lives in `crates/ryme-server`; wire format lives in `crates/ryme-proto`.
+
+## Security & license
+
+See [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [CHANGELOG.md](CHANGELOG.md). Licensed under [MIT](LICENSE). Distributed clients use Slint under the royalty-free desktop license with attribution; third-party notices (including Opus BSD-3) are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).

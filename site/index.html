@@ -4,24 +4,24 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0c0e">
-<title>Ryme — voice chat, stripped to the wire</title>
-<meta name="description" content="Self-hosted voice for a few people. No accounts. One invite. Opus over QUIC, with TLS on the same TCP port when UDP does not answer.">
+<title>Ryme — Lightweight self-hosted voice chat in Rust</title>
+<meta name="description" content="Lightweight self-hosted voice chat in Rust. Open-source TeamSpeak and Mumble alternative for small groups—low latency, runs on Raspberry Pi, no accounts.">
 <link rel="canonical" href="https://ryme.chat/">
 <link rel="sitemap" type="application/xml" title="Sitemap" href="/sitemap.xml">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Ryme">
 <meta property="og:url" content="https://ryme.chat/">
-<meta property="og:title" content="Ryme — voice chat, stripped to the wire">
-<meta property="og:description" content="Self-hosted voice for a few people. No accounts. One invite. Opus over QUIC, with TCP when UDP does not answer.">
+<meta property="og:title" content="Ryme — Lightweight self-hosted voice chat in Rust">
+<meta property="og:description" content="Lightweight self-hosted voice chat in Rust. Open-source TeamSpeak and Mumble alternative for small groups—low latency, runs on Raspberry Pi, no accounts.">
 <meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Ryme — voice chat, stripped to the wire">
-<meta name="twitter:description" content="Self-hosted voice for a few people. No accounts. One invite. Opus over QUIC, with TCP when UDP does not answer.">
+<meta name="twitter:title" content="Ryme — Lightweight self-hosted voice chat in Rust">
+<meta name="twitter:description" content="Lightweight self-hosted voice chat in Rust. Open-source TeamSpeak and Mumble alternative for small groups—low latency, runs on Raspberry Pi, no accounts.">
 <meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
-<meta property="og:image:alt" content="Ryme, voice chat stripped to the wire">
-<meta name="twitter:image:alt" content="Ryme, voice chat stripped to the wire">
+<meta property="og:image:alt" content="Ryme, lightweight self-hosted voice chat stripped to the wire">
+<meta name="twitter:image:alt" content="Ryme, lightweight self-hosted voice chat stripped to the wire">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -29,8 +29,23 @@
   "name": "Ryme",
   "url": "https://ryme.chat/",
   "applicationCategory": "CommunicationApplication",
-  "operatingSystem": "Windows, macOS, Linux",
-  "description": "Self-hosted voice for a few people. No accounts. One invite. Opus over QUIC, with TLS on the same TCP port when UDP does not answer.",
+  "applicationSubCategory": "Voice chat",
+  "operatingSystem": "Windows 10+, macOS 12+, Linux (x86_64 client; x86_64, arm64, armv7 server)",
+  "softwareRequirements": "Desktop OS for client; Linux or Docker (including Raspberry Pi) for ryme-server",
+  "description": "Lightweight self-hosted voice chat in Rust. Open-source TeamSpeak and Mumble alternative for small groups—low latency, runs on Raspberry Pi, no accounts.",
+  "keywords": "lightweight self-hosted voice chat, open-source TeamSpeak alternative, Mumble alternative, low-latency voice chat in Rust, Raspberry Pi voice server, QUIC voice chat",
+  "featureList": [
+    "48 kHz Opus voice with 10 ms ultra-low-latency and 20 ms standard frame modes",
+    "QUIC datagrams with automatic TLS 1.3 TCP fallback on port 1542",
+    "Pure-Rust PBFDAF acoustic echo cancellation with double-talk detection and residual echo suppression",
+    "On-device RNNoise noise suppression (Off, Balanced, Strong)",
+    "Certificate-pinned invite links with no accounts or certificate wizard",
+    "Single Rust server binary compatible with Raspberry Pi Zero 2W, Pi 4, and Pi 5",
+    "Decoupled wire protocol v2 across patch and UI releases",
+    "Lock-free server voice fanout and DSCP EF QoS packet marking",
+    "Native Slint desktop client for Windows, macOS, and Linux (no Electron)"
+  ],
+  "screenshot": "https://ryme.chat/app.png",
   "softwareVersion": "0.1.51",
   "license": "https://github.com/elvonpiko/ryme/blob/main/LICENSE",
   "codeRepository": "https://github.com/elvonpiko/ryme",
@@ -41,6 +56,54 @@
     "price": "0",
     "priceCurrency": "USD"
   }
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {
+      "@type": "Question",
+      "name": "How does Ryme compare to Mumble and TeamSpeak?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Ryme is a lightweight, MIT-licensed Rust alternative built for small groups. Unlike TeamSpeak, it has no closed-source server, no license tiers, and no permission trees. Unlike Mumble, it skips client certificate wizards and nested channel hierarchies in favor of one certificate-pinned invite link. Both Mumble and TeamSpeak remain better choices for very large communities or granular ACLs."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Can I run a Ryme server on a Raspberry Pi Zero 2W?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes. ryme-server ships prebuilt Linux binaries for armv7, aarch64, and x86_64 plus Docker images. The server only forwards encoded Opus packets without decoding or mixing them, and you can tune worker threads with RYME_WORKERS and cap memory in systemd for boards like the Raspberry Pi Zero 2W."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Is Ryme end-to-end encrypted or server-terminated TLS?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Ryme uses server-terminated TLS 1.3 (via QUIC datagrams or the TCP fallback). Each invite link pins the server certificate so there is no external relay or certificate authority, and the server does not decode or record audio, but participants are not end-to-end encrypted to each other."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What happens if UDP is blocked on my network (QUIC/TLS fallback)?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "The client starts a QUIC handshake over UDP port 1542 immediately. If QUIC has not completed after 300 ms, it also races TLS 1.3 over TCP on the exact same port and certificate. If TCP connects first, the call begins there while Ryme keeps probing QUIC, moving voice to datagrams only after a probe packet returns."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Does Ryme have acoustic echo cancellation and noise suppression?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes. The client includes pure-Rust PBFDAF acoustic echo cancellation with double-talk detection and residual echo suppression, alongside on-device continuous RNNoise suppression with Off, Balanced, and Strong modes. All DSP runs locally on your computer."
+      }
+    }
+  ]
 }
 </script>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -567,11 +630,18 @@ h2 {
 }
 .bench td {
   color: #D9F078;
-  font-size: 28px;
+  font-size: 24px;
   font-weight: 700;
-  letter-spacing: -0.6px;
+  letter-spacing: -0.5px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.bench td.note-val {
+  color: #e7e8eb;
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: 0;
+  white-space: normal;
 }
 .bench tbody tr + tr th,
 .bench tbody tr + tr td {
@@ -611,7 +681,8 @@ footer a:hover { color: #e7e8eb; }
   .t1 { left: auto; right: 14px; top: 2px; }
   .t2 { display: none; }
   .bench th, .bench td { padding: 14px 16px; }
-  .bench td { font-size: 22px; }
+  .bench td { font-size: 20px; }
+  .bench td.note-val { font-size: 14px; }
   .nav-links { gap: 12px; }
   .nav-links a.quiet { display: none; }
   .nav-links a:not(.star) { display: none; }
@@ -667,7 +738,8 @@ footer a:hover { color: #e7e8eb; }
       ryme
     </a>
     <div class="nav-links">
-      <a href="#call">Call</a>
+      <a href="#call">Specs</a>
+      <a href="/compare">Compare</a>
       <a href="#clients">Download</a>
       <a href="#host">Host</a>
       <a href="/docs/">Docs</a>
@@ -682,14 +754,13 @@ footer a:hover { color: #e7e8eb; }
     <span class="twinkle t1" aria-hidden="true"></span>
     <span class="twinkle t2" aria-hidden="true"></span>
     <div>
-      <p class="kicker"><a href="https://github.com/elvonpiko/ryme">Open source</a> · <a href="https://github.com/elvonpiko/ryme/blob/main/LICENSE">MIT</a> · Rust and Slint · Self-hosted</p>
-      <h1 id="hero-title">Voice chat, stripped to the wire.</h1>
-      <p class="lede" id="hero-lede">A small voice app for a few people. No accounts, no channel trees, no Electron. One server, one invite, Opus over QUIC. If UDP does not answer, the same port takes TLS.</p>
+      <p class="kicker"><a href="https://github.com/elvonpiko/ryme">Open source</a> · <a href="https://github.com/elvonpiko/ryme/blob/main/LICENSE">MIT</a> · Rust &amp; Slint · Self-hosted</p>
+      <h1 id="hero-title">Lightweight self-hosted voice chat.</h1>
+      <p class="lede" id="hero-lede">An open-source TeamSpeak and Mumble alternative written in Rust. Low-latency 48 kHz Opus over QUIC, with TLS 1.3 fallback on the same port—built to run on a Raspberry Pi with no accounts and no Electron.</p>
       <div class="paths">
         <a class="pill fill" id="hero-primary" href="#clients">Download client</a>
-        <a class="pill line" id="hero-secondary" href="/docs/">Self-host</a>
+        <a class="pill line" id="hero-secondary" href="/docs/raspberry-pi">Host on Linux / Pi</a>
       </div>
-      <p class="quiet-line" id="beta-note">Early beta. <a href="/docs/clients">Known limits</a></p>
       <p class="quiet-line" id="invite-note" hidden></p>
       <p class="get" id="invite-copy-row" hidden><button class="pill line" type="button" id="copy-invite" aria-live="polite">Copy invite</button></p>
     </div>
@@ -744,23 +815,68 @@ footer a:hover { color: #e7e8eb; }
   </section>
 
   <section id="call">
-    <p class="kicker">The call</p>
-    <h2>Speech stays with the talker.</h2>
-    <p class="section-copy">Voice is 48 kHz Opus. A late packet is skipped instead of played behind the conversation. Soften noise uses RNNoise on this computer. Mute, deafen, push-to-talk, and text chat are in the same window.</p>
+    <p class="kicker">The call · <a href="/docs/architecture">Architecture deep dive</a></p>
+    <h2>Built for low latency on small hardware.</h2>
+    <p class="section-copy">48 kHz Opus in 10 ms ultra-low-latency or 20 ms standard frames, pushed over QUIC datagrams with DSCP EF QoS. Pure-Rust echo cancellation and continuous RNNoise run locally on your machine.</p>
     <ul class="features">
-      <li>Text chat while someone is still in the room</li>
-      <li>Push-to-talk, mute, and deafen</li>
-      <li>RNNoise noise removal on this computer</li>
-      <li>QUIC first, then TLS on the same port</li>
+      <li>PBFDAF acoustic echo cancellation with double-talk detection and residual echo suppression</li>
+      <li>On-device RNNoise noise suppression (Off / Balanced / Strong)</li>
+      <li>Lock-free <code>rtrb</code> audio ring and adaptive jitter cushion (10 ms floor)</li>
+      <li>QUIC first, then TLS 1.3 on TCP port 1542 when UDP is blocked</li>
     </ul>
-    <p class="fine">The automated call test sends one talker to one listener over a path with 25 ms of delay, 8 ms of jitter, and 2% loss, then checks that the heard speech still matches what was said.</p>
+    <div class="bench">
+      <table>
+        <thead>
+          <tr>
+            <th>Metric</th>
+            <th class="n">Ryme</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th>Client stack</th>
+            <td class="note-val">Native Rust + Slint (no Electron, no Chromium)</td>
+          </tr>
+          <tr>
+            <th>Server stack</th>
+            <td class="note-val">Single Rust binary, zero database (no JVM/Node)</td>
+          </tr>
+          <tr>
+            <th>Server RAM (idle / 10 / 25 speakers)</th>
+            <td class="note-val">Measured on-device via <code>bench/measure.sh</code></td>
+          </tr>
+          <tr>
+            <th>Raspberry Pi support</th>
+            <td class="note-val">Zero 2W, Pi 4, Pi 5 (<code>armv7</code> / <code>aarch64</code>)</td>
+          </tr>
+          <tr>
+            <th>Opus frame modes</th>
+            <td>10 ms / 20 ms</td>
+          </tr>
+          <tr>
+            <th>Jitter cushion floor</th>
+            <td>10 ms</td>
+          </tr>
+          <tr>
+            <th>Voice packet header</th>
+            <td>14 B</td>
+          </tr>
+          <tr>
+            <th>Accounts / cert wizard</th>
+            <td>0</td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="fine">Honest specs from the repository and wire protocol v2. No fabricated benchmarks—server <code>VmRSS</code> and thread CPU% are measured directly on hardware via <a href="https://github.com/elvonpiko/ryme/blob/main/bench/measure.sh">bench/measure.sh</a> (idle, 10 speakers, and 25 speakers sending 120-byte packets every 20 ms for 12 s).</p>
+      <p class="fine">Comparing options? See <a href="/compare">Ryme vs Mumble, TeamSpeak &amp; Discord</a>.</p>
+    </div>
   </section>
 
   <section id="clients">
     <span class="twinkle t4" aria-hidden="true"></span>
     <p class="kicker">Download</p>
     <h2>The client for this computer.</h2>
-    <p class="section-copy">Windows, Mac, and Linux. Phones and tablets are not supported. This release is 0.1.51, an early beta. The client and the server have to be the same version. <a href="https://github.com/elvonpiko/ryme/blob/main/CHANGELOG.md">Changelog</a>.</p>
+    <p class="section-copy">Windows, Mac, and Linux. Release 0.1.51. Clients and servers stay compatible across patch and UI releases as long as they share wire protocol v2. <a href="https://github.com/elvonpiko/ryme/blob/main/CHANGELOG.md">Changelog</a> · <a href="/docs/clients">Known limits</a>.</p>
     <p class="get"><a class="pill fill" id="your-dl" href="/docs/clients">Download for this computer</a></p>
     <p class="quiet-line" id="dl-note"></p>
     <div class="platforms">
@@ -792,7 +908,7 @@ footer a:hover { color: #e7e8eb; }
     <span class="twinkle t3" aria-hidden="true"></span>
     <p class="kicker">Host</p>
     <h2>One command installs the server.</h2>
-    <p class="section-copy">Linux, including a Pi. The script checks the Ed25519 signature and the SHA-256 checksum, then installs the binary. It needs <code>curl</code>, <code>openssl</code>, <code>python3</code>, and <code>sha256sum</code>. Docker is the other way, on the <a href="/docs/docker">Docker page</a>.</p>
+    <p class="section-copy">Linux, including Raspberry Pi Zero 2W, Pi 4, and Pi 5. The script verifies the Ed25519 signature and SHA-256 checksum, then installs the binary. Needs <code>curl</code>, <code>openssl</code>, <code>python3</code>, and <code>sha256sum</code>. Guides: <a href="/docs/raspberry-pi">Raspberry Pi</a> · <a href="/docs/docker">Docker</a>.</p>
     <div class="install">
       <code id="cmd">curl -fsSL https://ryme.chat/install | sh</code>
       <button class="pill fill" type="button" id="copy" aria-live="polite">Copy</button>
@@ -812,8 +928,11 @@ footer a:hover { color: #e7e8eb; }
       ryme
     </a>
     <div>
-      <a href="https://github.com/elvonpiko/ryme">GitHub</a>
+      <a href="/compare">Compare</a>
       · <a href="/docs/">Docs</a>
+      · <a href="/docs/raspberry-pi">Raspberry Pi</a>
+      · <a href="/docs/architecture">Architecture</a>
+      · <a href="https://github.com/elvonpiko/ryme">GitHub</a>
       · <a href="https://github.com/elvonpiko/ryme/releases">Releases</a>
       · <a href="https://github.com/elvonpiko/ryme/blob/main/LICENSE">MIT</a>
     </div>
@@ -944,7 +1063,9 @@ document.getElementById("copy").addEventListener("click", function () {
   function placeOf(raw) {
     var host = raw;
     var rest = "";
+    var bracketed = false;
     if (host.charAt(0) === "[") {
+      bracketed = true;
       var end = host.indexOf("]");
       if (end < 2) return null;
       rest = host.slice(end + 1);
@@ -957,7 +1078,12 @@ document.getElementById("copy").addEventListener("click", function () {
         host = host.slice(0, colon);
       }
     }
-    if (!host || /[\s\/\[\]:]/.test(host)) return null;
+    if (!host) return null;
+    if (bracketed) {
+      if (host.indexOf(":") < 0 || !/^[0-9A-Fa-f:.]+$/.test(host)) return null;
+    } else if (/[\s\/\[\]:]/.test(host)) {
+      return null;
+    }
     if (rest === "") return host;
     var portText = rest.slice(1);
     var port = Number(portText);

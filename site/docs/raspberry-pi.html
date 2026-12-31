@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0c0e">
+<title>Raspberry Pi server guide — Ryme</title>
+<meta name="description" content="Self-host Ryme voice chat on Raspberry Pi Zero 2W, Pi 4, or Pi 5. Step-by-step binary and Docker setup, systemd limits, ufw, DuckDNS, and benchmarking.">
+<link rel="canonical" href="https://ryme.chat/docs/raspberry-pi">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ryme">
+<meta property="og:url" content="https://ryme.chat/docs/raspberry-pi">
+<meta property="og:title" content="Raspberry Pi server guide — Ryme">
+<meta property="og:description" content="Self-host Ryme voice chat on Raspberry Pi Zero 2W, Pi 4, or Pi 5. Step-by-step binary and Docker setup, systemd limits, ufw, DuckDNS, and benchmarking.">
+<meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Ryme voice chat server on Raspberry Pi">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Raspberry Pi server guide — Ryme">
+<meta name="twitter:description" content="Self-host Ryme voice chat on Raspberry Pi Zero 2W, Pi 4, or Pi 5. Step-by-step binary and Docker setup, systemd limits, ufw, DuckDNS, and benchmarking.">
+<meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
+<meta name="twitter:image:alt" content="Ryme voice chat server on Raspberry Pi">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "Self-host Ryme on Raspberry Pi Zero 2W, Pi 4, or Pi 5",
+  "url": "https://ryme.chat/docs/raspberry-pi",
+  "description": "Self-host Ryme voice chat on Raspberry Pi Zero 2W, Pi 4, or Pi 5. Step-by-step binary and Docker setup, systemd limits, ufw, DuckDNS, and benchmarking.",
+  "about": "Raspberry Pi voice chat server",
+  "breadcrumb": {
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      { "@type": "ListItem", "position": 1, "name": "Ryme", "item": "https://ryme.chat/" },
+      { "@type": "ListItem", "position": 2, "name": "Docs", "item": "https://ryme.chat/docs/" },
+      { "@type": "ListItem", "position": 3, "name": "Raspberry Pi", "item": "https://ryme.chat/docs/raspberry-pi" }
+    ]
+  }
+}
+</script>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<div class="sky" aria-hidden="true">
+  <i style="left:12%;top:18%;opacity:.4"></i>
+  <i style="left:70%;top:12%;opacity:.3"></i>
+  <i style="left:84%;top:30%;opacity:.45"></i>
+  <i style="left:40%;top:80%;opacity:.25"></i>
+</div>
+<div class="wrap">
+  <nav>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
+      ryme
+    </a>
+    <div class="nav-links">
+      <a href="/compare">Compare</a>
+      <a class="here" href="/docs/">Docs</a>
+      <a class="hide-sm" href="/#clients">Download</a>
+      <a class="star" href="https://github.com/elvonpiko/ryme">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.2l1.7 3.9 4.2.4-3.2 2.8.9 4.1L8 10.3 4.4 12.4l.9-4.1L2.1 5.5l4.2-.4z"/></svg>
+        Star
+      </a>
+    </div>
+  </nav>
+  <div class="doc">
+    <aside class="side">
+      <a href="/docs/">Overview</a>
+      <a href="/docs/server">Server</a>
+      <a class="here" href="/docs/raspberry-pi">Raspberry Pi</a>
+      <a href="/docs/docker">Docker</a>
+      <a href="/docs/clients">Clients</a>
+      <a href="/docs/reach">Network</a>
+      <a href="/docs/architecture">Architecture</a>
+      <span class="side-sep" aria-hidden="true"></span>
+      <a href="/compare">Compare</a>
+    </aside>
+    <article class="prose" id="content">
+      <p class="kicker">Self-hosting guide</p>
+      <h1>Run Ryme on a Raspberry Pi</h1>
+      <p class="lede"><code>ryme-server</code> is a single Rust binary that forwards encoded Opus packets without decoding or mixing them. It ships prebuilt for <code>aarch64</code> and <code>armv7</code>, making it a natural fit for a Pi Zero 2W, Pi 4, or Pi 5.</p>
+
+      <h2>1. Pick your board &amp; OS</h2>
+      <ul>
+        <li><strong>Raspberry Pi Zero 2W (512 MB RAM):</strong> Works well with Raspberry Pi OS Lite (64-bit <code>aarch64</code> or 32-bit <code>armv7l</code>). Prefer the direct binary over Docker to avoid container daemon overhead, and set <code>RYME_WORKERS=1</code> or <code>2</code>.</li>
+        <li><strong>Raspberry Pi 4 / Pi 5:</strong> Use Raspberry Pi OS Lite (64-bit <code>aarch64</code>). Either the native binary or Docker Compose works comfortably.</li>
+        <li><strong>Wired Ethernet:</strong> Strongly recommended over Wi-Fi on Pi 4/5 to keep jitter low for 10 ms voice frames.</li>
+      </ul>
+
+      <h2>2. Install the binary (recommended on Pi Zero 2W)</h2>
+      <p>The installer detects <code>aarch64</code> or <code>armv7l</code>, verifies the Ed25519 signature and SHA-256 checksum, and places <code>ryme-server</code> in <code>/usr/local/bin</code> when run as root:</p>
+      <pre><code>curl -fsSL https://ryme.chat/install | sudo sh</code></pre>
+      <p>Required tools on the Pi: <code>curl</code>, <code>openssl</code>, <code>python3</code>, and <code>sha256sum</code>.</p>
+
+      <h2>3. Or run with Docker Compose</h2>
+      <p>On a Pi 4 or Pi 5 that already runs Docker, pull the published image instead:</p>
+      <pre><code>mkdir ryme &amp;&amp; cd ryme
+curl -fsSL https://ryme.chat/compose.yaml -o compose.yaml
+printf 'RYME_PUBLIC=yourname.duckdns.org:1542\n' &gt; .env
+docker compose up -d
+docker compose logs ryme</code></pre>
+      <p>See the <a href="/docs/docker">Docker page</a> for backups, upgrades, and the <code>playit</code> tunnel compose file when your ISP uses CGNAT.</p>
+
+      <h2>4. Harden systemd &amp; limit memory</h2>
+      <p>Create a dedicated unprivileged user and data directory:</p>
+      <pre><code>sudo useradd --system --home /var/lib/ryme --shell /usr/sbin/nologin ryme
+sudo mkdir -p /var/lib/ryme
+sudo chown ryme:ryme /var/lib/ryme</code></pre>
+      <p>Save <code>/etc/systemd/system/ryme-server.service</code> (matching <code>packaging/linux/ryme-server.service</code> in the repository, adjusting <code>RYME_WORKERS</code> and memory caps for your board):</p>
+      <pre><code>[Unit]
+Description=Ryme voice server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ryme
+Group=ryme
+Environment=RYME_DATA=/var/lib/ryme
+Environment=RYME_PUBLIC=yourname.duckdns.org:1542
+# Use 1 on single-core hosts or when memory is very tight.
+Environment=RYME_WORKERS=2
+ExecStart=/usr/local/bin/ryme-server
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=5
+MemoryHigh=64M
+MemoryMax=128M
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/ryme
+AmbientCapabilities=
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target</code></pre>
+      <p>On very tight boards, set <code>RYME_WORKERS=1</code> and adjust <code>MemoryHigh</code>/<code>MemoryMax</code> only after measuring peak <code>VmRSS</code> under load with <code>bench/measure.sh</code>. Enable and grab your invite link:</p>
+      <pre><code>sudo systemctl daemon-reload
+sudo systemctl enable --now ryme-server
+journalctl -u ryme-server -n 20</code></pre>
+
+      <h2>5. Open the firewall (ufw or nftables)</h2>
+      <p>Both UDP (QUIC) and TCP (TLS 1.3 fallback) share port <code>1542</code>. Allow both protocols.</p>
+      <p><strong>Using ufw:</strong></p>
+      <pre><code>sudo ufw allow 1542/udp
+sudo ufw allow 1542/tcp
+sudo ufw reload</code></pre>
+      <p><strong>Using nftables:</strong></p>
+      <pre><code>sudo nft add rule inet filter input udp dport 1542 accept
+sudo nft add rule inet filter input tcp dport 1542 accept</code></pre>
+
+      <h2>6. Forward port 1542 on your router</h2>
+      <ol>
+        <li>Give the Pi a static LAN IP (DHCP reservation on your router).</li>
+        <li>Add a port forwarding rule for <strong>both UDP and TCP</strong> external port <code>1542</code> to internal port <code>1542</code> on the Pi&rsquo;s LAN IP.</li>
+        <li>If your ISP puts you behind CGNAT (common on LTE/fiber), port forwarding will not reach the Pi. Use the <a href="/docs/docker">playit Docker setup</a> instead, noting the single-port fallback caveat on that page.</li>
+      </ol>
+
+      <h2>7. Set up DuckDNS (or another DDNS)</h2>
+      <p>Home IPs change. Point a free DuckDNS subdomain (or any DNS-only A record) at your home IP so your invite stays valid after a router reboot:</p>
+      <ol>
+        <li>Create a subdomain on DuckDNS and grab your token.</li>
+        <li>Add a small cron job on the Pi (every 5 minutes) to refresh it:</li>
+      </ol>
+      <pre><code>*/5 * * * * curl -fsS "https://www.duckdns.org/update?domains=YOURNAME&amp;token=YOURTOKEN&amp;ip=" &gt;/dev/null</code></pre>
+      <p>Set <code>RYME_PUBLIC=yourname.duckdns.org:1542</code> and restart <code>ryme-server</code>. Your existing certificate in <code>/var/lib/ryme</code> stays intact, and the log prints the updated <code>https://ryme.chat/#yourname.duckdns.org/…</code> invite. Do <em>not</em> put Cloudflare&rsquo;s orange-cloud HTTP proxy in front of a Ryme domain—it drops UDP.</p>
+
+      <h2>8. Measure real RAM &amp; CPU with <code>bench/measure.sh</code></h2>
+      <p>Do not trust <code>docker stats</code> on small containers—it can report zero. Run the repo&rsquo;s measurement harness directly against the local container or loopback address on the Pi to capture real <code>VmRSS</code> and total thread CPU% across idle, 10 speakers, and 25 speakers:</p>
+      <pre><code>cargo build --release --manifest-path bench/load/Cargo.toml
+./bench/measure.sh 'ryme://127.0.0.1:1542/&lt;86-char-token&gt;'</code></pre>
+      <div class="callout note">
+        <p><strong>Measurement discipline:</strong> <code>bench/measure.sh</code> refuses public tunnel addresses and measures 120-byte voice packets sent every 20 ms for 12 seconds per stage (idle, 10 speakers, 25 speakers). Every published number on ryme.chat comes directly from that script—never estimates.</p>
+      </div>
+
+      <h2>Next steps</h2>
+      <ul>
+        <li>Edit room names in <code>/var/lib/ryme/channels</code> (one per line) and restart.</li>
+        <li>Verify UDP + TCP reachability from outside your LAN with <code>ryme --probe '&lt;invite&gt;'</code>.</li>
+        <li>Read the <a href="/docs/architecture">Architecture</a> page to see how voice packets stay light on the Pi.</li>
+      </ul>
+    </article>
+  </div>
+  <footer>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
+      ryme
+    </a>
+    <div>
+      <a href="/compare">Compare</a>
+      · <a href="/docs/">Docs</a>
+      · <a href="/docs/raspberry-pi">Raspberry Pi</a>
+      · <a href="/docs/architecture">Architecture</a>
+      · <a href="https://github.com/elvonpiko/ryme">GitHub</a>
+    </div>
+  </footer>
+</div>
+</body>
+</html>

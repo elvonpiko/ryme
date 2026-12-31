@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0c0e">
+<title>Ryme vs Mumble, TeamSpeak &amp; Discord — Voice Chat Comparison</title>
+<meta name="description" content="Compare Ryme vs Mumble, TeamSpeak, and Discord on setup, latency, RAM, accounts, QUIC fallback, echo cancellation, Raspberry Pi support, and privacy.">
+<link rel="canonical" href="https://ryme.chat/compare">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ryme">
+<meta property="og:url" content="https://ryme.chat/compare">
+<meta property="og:title" content="Ryme vs Mumble, TeamSpeak &amp; Discord — Voice Chat Comparison">
+<meta property="og:description" content="Compare Ryme vs Mumble, TeamSpeak, and Discord on setup, latency, RAM, accounts, QUIC fallback, echo cancellation, Raspberry Pi support, and privacy.">
+<meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Ryme vs Mumble, TeamSpeak, and Discord comparison">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Ryme vs Mumble, TeamSpeak &amp; Discord — Voice Chat Comparison">
+<meta name="twitter:description" content="Compare Ryme vs Mumble, TeamSpeak, and Discord on setup, latency, RAM, accounts, QUIC fallback, echo cancellation, Raspberry Pi support, and privacy.">
+<meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
+<meta name="twitter:image:alt" content="Ryme vs Mumble, TeamSpeak, and Discord comparison">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "WebPage",
+  "name": "Ryme vs Mumble, TeamSpeak & Discord",
+  "url": "https://ryme.chat/compare",
+  "description": "Compare Ryme vs Mumble, TeamSpeak, and Discord on setup, latency, RAM, accounts, QUIC fallback, echo cancellation, Raspberry Pi support, and privacy.",
+  "isPartOf": {
+    "@type": "WebSite",
+    "name": "Ryme",
+    "url": "https://ryme.chat/"
+  },
+  "breadcrumb": {
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      { "@type": "ListItem", "position": 1, "name": "Ryme", "item": "https://ryme.chat/" },
+      { "@type": "ListItem", "position": 2, "name": "Compare", "item": "https://ryme.chat/compare" }
+    ]
+  }
+}
+</script>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<div class="sky" aria-hidden="true">
+  <i style="left:12%;top:18%;opacity:.4"></i>
+  <i style="left:70%;top:12%;opacity:.3"></i>
+  <i style="left:84%;top:30%;opacity:.45"></i>
+  <i style="left:40%;top:80%;opacity:.25"></i>
+</div>
+<div class="wrap">
+  <nav>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
+      ryme
+    </a>
+    <div class="nav-links">
+      <a class="here" href="/compare">Compare</a>
+      <a href="/docs/">Docs</a>
+      <a class="hide-sm" href="/#clients">Download</a>
+      <a class="star" href="https://github.com/elvonpiko/ryme">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.2l1.7 3.9 4.2.4-3.2 2.8.9 4.1L8 10.3 4.4 12.4l.9-4.1L2.1 5.5l4.2-.4z"/></svg>
+        Star
+      </a>
+    </div>
+  </nav>
+  <div class="doc">
+    <aside class="side">
+      <a href="/docs/">Overview</a>
+      <a href="/docs/server">Server</a>
+      <a href="/docs/raspberry-pi">Raspberry Pi</a>
+      <a href="/docs/docker">Docker</a>
+      <a href="/docs/clients">Clients</a>
+      <a href="/docs/reach">Network</a>
+      <a href="/docs/architecture">Architecture</a>
+      <span class="side-sep" aria-hidden="true"></span>
+      <a class="here" href="/compare">Compare</a>
+    </aside>
+    <article class="prose wide" id="content">
+      <p class="kicker">Open-source voice chat comparison</p>
+      <h1>Ryme vs Mumble, TeamSpeak &amp; Discord</h1>
+      <p class="lede">Each tool optimizes for a different group. Here is an honest side-by-side look at where Ryme fits—and where Mumble, TeamSpeak, or Discord is the better choice.</p>
+
+      <div class="table-wrap">
+        <table class="cmp">
+          <thead>
+            <tr>
+              <th>Feature</th>
+              <th class="ryme-col">Ryme</th>
+              <th>Mumble</th>
+              <th>TeamSpeak</th>
+              <th>Discord</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th>Self-hosted</th>
+              <td class="ryme-col"><span class="yes">Yes</span> (single Rust binary or Docker)</td>
+              <td>Yes (<code>mumble-server</code> / Murmur)</td>
+              <td>Yes (server binary; slot limits on free tier)</td>
+              <td><span class="no">No</span> (cloud-hosted only)</td>
+            </tr>
+            <tr>
+              <th>License</th>
+              <td class="ryme-col"><span class="yes">MIT</span> (client &amp; server)</td>
+              <td>BSD-3-Clause</td>
+              <td>Proprietary</td>
+              <td>Proprietary</td>
+            </tr>
+            <tr>
+              <th>Client stack / footprint</th>
+              <td class="ryme-col">Native Rust + Slint (no Electron)</td>
+              <td>Native C++ + Qt</td>
+              <td>Native C++ (TS3) / Qt+Chromium (TS5/TS6)</td>
+              <td>Electron (Chromium-based)</td>
+            </tr>
+            <tr>
+              <th>Server footprint</th>
+              <td class="ryme-col">Rust + Tokio, zero DB; measure via <code>bench/measure.sh</code></td>
+              <td>C++ + SQLite, lightweight</td>
+              <td>C++ + SQLite/MariaDB, lightweight</td>
+              <td>Hosted by Discord</td>
+            </tr>
+            <tr>
+              <th>Typical setup</th>
+              <td class="ryme-col"><span class="yes">One command</span>, one invite link</td>
+              <td>Install, config INI, cert prompt, ACLs</td>
+              <td>Install, privilege key, permission tree</td>
+              <td>Create account &amp; server (minutes)</td>
+            </tr>
+            <tr>
+              <th>Accounts required</th>
+              <td class="ryme-col"><span class="yes">None</span> (pick a display name)</td>
+              <td>Optional (client cert used for identity)</td>
+              <td>Optional/encouraged (myTeamSpeak)</td>
+              <td>Required</td>
+            </tr>
+            <tr>
+              <th>Certificate wizard</th>
+              <td class="ryme-col"><span class="yes">None</span> (pinned in invite hash)</td>
+              <td>Yes (self-signed client cert flow)</td>
+              <td>No (uses server keys / tokens)</td>
+              <td>No (centralized TLS)</td>
+            </tr>
+            <tr>
+              <th>Transport &amp; fallback</th>
+              <td class="ryme-col">QUIC datagrams + TLS 1.3 TCP on same port (1542)</td>
+              <td>UDP voice + TCP tunnel fallback</td>
+              <td>UDP voice (custom protocol)</td>
+              <td>WebRTC / UDP via Discord relays</td>
+            </tr>
+            <tr>
+              <th>Echo cancellation</th>
+              <td class="ryme-col"><span class="yes">Yes</span> (pure-Rust PBFDAF + DTD + RES)</td>
+              <td>Yes (built-in speex/echo cancel)</td>
+              <td>Yes (built-in AEC option)</td>
+              <td>Yes (WebRTC / Krisp integration)</td>
+            </tr>
+            <tr>
+              <th>Noise suppression</th>
+              <td class="ryme-col">On-device RNNoise (Off / Balanced / Strong)</td>
+              <td>RNNoise / Speex</td>
+              <td>Built-in RNNoise / noise gate</td>
+              <td>Krisp / standard suppression</td>
+            </tr>
+            <tr>
+              <th>10 ms ultra-low latency</th>
+              <td class="ryme-col"><span class="yes">Yes</span> (10 ms / 20 ms Opus; 10 ms jitter floor)</td>
+              <td>Yes (10 ms–60 ms Opus frames)</td>
+              <td>Opus voice, typically 20 ms frames</td>
+              <td>No (cloud relay &amp; WebRTC pipeline)</td>
+            </tr>
+            <tr>
+              <th>Raspberry Pi support</th>
+              <td class="ryme-col"><span class="yes">Yes</span> (Zero 2W, Pi 4, Pi 5; <code>armv7</code> / <code>aarch64</code>)</td>
+              <td>Yes (runs well on Pi)</td>
+              <td>Unofficial / x86_64 emulation usually needed</td>
+              <td>Hosted (no server to run)</td>
+            </tr>
+            <tr>
+              <th>Voice encryption model</th>
+              <td class="ryme-col">Server-terminated TLS 1.3 (not E2EE)</td>
+              <td>Server-terminated TLS (not E2EE)</td>
+              <td>Optional encrypted channels (not E2EE)</td>
+              <td>E2EE rollout (DAVE) for voice/video</td>
+            </tr>
+            <tr>
+              <th>Video / screen share</th>
+              <td class="ryme-col"><span class="no">No</span> (voice + ephemeral text only)</td>
+              <td>No (voice + text)</td>
+              <td>TS6 adds screen share / community tools</td>
+              <td><span class="yes">Yes</span> (HD video &amp; screen share)</td>
+            </tr>
+            <tr>
+              <th>Mobile &amp; web clients</th>
+              <td class="ryme-col"><span class="no">Desktop only</span> (Win/macOS/Linux)</td>
+              <td>Community mobile apps (Mumla, etc.)</td>
+              <td>Mobile apps (paid/store)</td>
+              <td><span class="yes">Yes</span> (iOS, Android, web)</td>
+            </tr>
+            <tr>
+              <th>Persistent chat &amp; roles</th>
+              <td class="ryme-col"><span class="no">No</span> (flat rooms, memory-only chat)</td>
+              <td>Basic text, nested channels &amp; ACLs</td>
+              <td>Rich roles, channels &amp; permission trees</td>
+              <td><span class="yes">Yes</span> (forums, bots, full history)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="fine">We do not publish estimated RAM figures for competitors or Ryme without citing a reproducible harness. Run <a href="https://github.com/elvonpiko/ryme/blob/main/bench/measure.sh">bench/measure.sh</a> to measure Ryme&rsquo;s exact <code>VmRSS</code> and CPU% on your own hardware.</p>
+
+      <h2>When to choose Ryme</h2>
+      <ul>
+        <li>You want a lightweight self-hosted voice chat server for a small group (default cap 32 people, 16 rooms) running on a cheap VPS or Raspberry Pi Zero 2W.</li>
+        <li>You want friends to join by clicking one link—no account signup, no client certificate wizard, and no nested permission tree to configure.</li>
+        <li>You care about a small native Rust client without Electron, local PBFDAF echo cancellation, on-device RNNoise, and 10 ms Opus framing.</li>
+        <li>Some friends sit behind restrictive networks where UDP drops: Ryme races QUIC over UDP and TLS 1.3 over TCP on the exact same port.</li>
+      </ul>
+
+      <h2>When to choose Mumble</h2>
+      <ul>
+        <li>You need deep ACLs, linked/nested channels, positional audio for supported games, or mature third-party mobile clients (like Mumla).</li>
+        <li>You want a battle-tested BSD-licensed codebase that has been running large open communities for over a decade.</li>
+      </ul>
+
+      <h2>When to choose TeamSpeak</h2>
+      <ul>
+        <li>You manage a gaming clan that relies on granular role hierarchies, channel passwords, plugins, or existing TeamSpeak hosting providers.</li>
+        <li>You want polished mobile apps alongside a long-standing desktop client.</li>
+      </ul>
+
+      <h2>When to choose Discord</h2>
+      <ul>
+        <li>You need video calls, screen sharing, persistent searchable chat history, bots, web access, or phone apps.</li>
+        <li>You want zero server maintenance and end-to-end encrypted voice/video calls via Discord&rsquo;s DAVE protocol rollout—and you are comfortable relying on a proprietary hosted platform.</li>
+      </ul>
+
+      <div class="callout note">
+        <p><strong>Privacy note on Ryme:</strong> Transport encryption uses TLS 1.3 terminated at your own server (pinned by the invite link so no certificate authority or relay sits in the middle). The server does not decode or record audio, and chat vanishes when the last person leaves—but participants are <em>not</em> end-to-end encrypted to each other.</p>
+      </div>
+
+      <div class="cta-row">
+        <a class="pill fill" href="/#clients">Download Ryme</a>
+        <a class="pill line" href="/docs/raspberry-pi">Raspberry Pi guide</a>
+        <a class="pill line" href="/docs/architecture">Architecture</a>
+      </div>
+    </article>
+  </div>
+  <footer>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
+      ryme
+    </a>
+    <div>
+      <a href="/compare">Compare</a>
+      · <a href="/docs/">Docs</a>
+      · <a href="/docs/raspberry-pi">Raspberry Pi</a>
+      · <a href="/docs/architecture">Architecture</a>
+      · <a href="https://github.com/elvonpiko/ryme">GitHub</a>
+    </div>
+  </footer>
+</div>
+</body>
+</html>

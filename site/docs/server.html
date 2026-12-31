@@ -5,20 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0c0e">
 <title>Server — Ryme</title>
-<meta name="description" content="Install ryme-server, open UDP and TCP 1542, and share the invite it prints.">
+<meta name="description" content="Install the ryme-server Rust binary on Linux or Raspberry Pi, open UDP and TCP port 1542, configure systemd, and manage invites, locks, and bans.">
 <link rel="canonical" href="https://ryme.chat/docs/server">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Ryme">
 <meta property="og:url" content="https://ryme.chat/docs/server">
 <meta property="og:title" content="Server — Ryme">
-<meta property="og:description" content="Install ryme-server, open UDP and TCP 1542, and share the invite it prints.">
+<meta property="og:description" content="Install the ryme-server Rust binary on Linux or Raspberry Pi, open UDP and TCP port 1542, configure systemd, and manage invites, locks, and bans.">
 <meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Ryme, voice chat stripped to the wire">
+<meta property="og:image:alt" content="Ryme, lightweight self-hosted voice chat stripped to the wire">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Server — Ryme">
-<meta name="twitter:description" content="Install ryme-server, open UDP and TCP 1542, and share the invite it prints.">
+<meta name="twitter:description" content="Install the ryme-server Rust binary on Linux or Raspberry Pi, open UDP and TCP port 1542, configure systemd, and manage invites, locks, and bans.">
 <meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
 <meta name="twitter:image:alt" content="Ryme, voice chat stripped to the wire">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -41,7 +41,9 @@
       ryme
     </a>
     <div class="nav-links">
+      <a href="/compare">Compare</a>
       <a class="here" href="/docs/">Docs</a>
+      <a class="hide-sm" href="/#clients">Download</a>
       <a class="star" href="https://github.com/elvonpiko/ryme">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.2l1.7 3.9 4.2.4-3.2 2.8.9 4.1L8 10.3 4.4 12.4l.9-4.1L2.1 5.5l4.2-.4z"/></svg>
         Star
@@ -52,15 +54,19 @@
     <aside class="side">
       <a href="/docs/">Overview</a>
       <a class="here" href="/docs/server">Server</a>
-      <a href="/docs/clients">Clients</a>
+      <a href="/docs/raspberry-pi">Raspberry Pi</a>
       <a href="/docs/docker">Docker</a>
+      <a href="/docs/clients">Clients</a>
       <a href="/docs/reach">Network</a>
+      <a href="/docs/architecture">Architecture</a>
+      <span class="side-sep" aria-hidden="true"></span>
+      <a href="/compare">Compare</a>
     </aside>
     <article class="prose" id="content">
       <h1>ryme-server</h1>
-      <p class="lede">One binary. No database. The first start writes a certificate and prints the invite.</p>
+      <p class="lede">One Rust binary for <code>x86_64</code>, <code>aarch64</code>, and <code>armv7</code>. No database. The first start writes a certificate and prints the invite.</p>
       <h2>Install</h2>
-      <p>Linux, including Raspberry Pi OS. The script downloads the binary and checks it. It does not start the server.</p>
+      <p>Linux, including Raspberry Pi OS. The script downloads the binary and checks it. It does not start the server. For Pi Zero 2W, Pi 4, or Pi 5 specifics, see the <a href="/docs/raspberry-pi">Raspberry Pi guide</a>.</p>
       <pre><code>curl -fsSL https://ryme.chat/install | sh</code></pre>
       <p>The script needs <code>curl</code>, <code>openssl</code>, <code>python3</code>, and <code>sha256sum</code>. It checks the Ed25519 signature and the SHA-256 checksum before it installs anything. With <code>sudo</code>, the binary lands in <code>/usr/local/bin</code>. Without it, in <code>~/.local/bin</code>. <a href="/docs/docker">Docker</a> is the same server when you would rather not install a binary.</p>
       <h2>Start</h2>
@@ -68,7 +74,7 @@
 sudo RYME_DATA=/var/lib/ryme RYME_PUBLIC=203.0.113.4:1542 /usr/local/bin/ryme-server</code></pre>
       <p>If the binary is in <code>~/.local/bin</code>, run that full path. <code>sudo ryme-server</code> will not find it.</p>
       <h2>Keep it running</h2>
-      <p>The server does not update itself. Stop it, replace the binary, and start it again. The client and the server have to be the same version. Copy <code>RYME_DATA</code> to back up the certificate, invite, and host key. A quiet room uses little CPU. Each extra speaker adds one Opus stream to every listener. The server writes startup, admitted names and cards, and connection failures to stderr. With the systemd unit those lines are in <code>journalctl -u ryme-server</code>. Ryme does not rotate or expire them.</p>
+      <p>The server does not update itself. Stop it, replace the binary, and start it again. Clients and servers stay compatible across patch and UI releases as long as they share wire protocol v2. Copy <code>RYME_DATA</code> to back up the certificate, invite, and host key. A quiet room uses little CPU. Each extra speaker adds one forwarded Opus stream per listener. The server writes startup, admitted names and cards, and connection failures to stderr (in <code>journalctl -u ryme-server</code> under systemd). Ryme does not rotate or expire logs.</p>
       <pre><code>sudo useradd --system --home /var/lib/ryme --shell /usr/sbin/nologin ryme
 sudo mkdir -p /var/lib/ryme
 sudo chown ryme:ryme /var/lib/ryme
@@ -84,6 +90,7 @@ sudo systemctl enable --now ryme-server</code></pre>
         <li><code>RYME_BIND</code> — listen address. Default <code>0.0.0.0:1542</code>. UDP and TCP share that port.</li>
         <li><code>RYME_PUBLIC</code> — the host and port printed in the invite, such as <code>voice.example:1542</code>.</li>
         <li><code>RYME_DATA</code> — certificate, admission token, and host key. Default <code>ryme-data</code>.</li>
+        <li><code>RYME_WORKERS</code> — optional Tokio worker thread count (useful on constrained boards like a Pi Zero 2W).</li>
       </ul>
       <p>A domain replaces the IP. Point the name at this machine, set <code>RYME_PUBLIC</code>, and start again. The certificate stays. <code>--new-invite</code> retires the token and prints a new link. The certificate is unchanged. People already connected stay.</p>
       <p>Room names are lines in <code>$RYME_DATA/channels</code>, one per line. A new server writes Room 1 and Room 2 there. Restart to load them. A line starting with <code>#</code> is a note.</p>
@@ -93,9 +100,10 @@ sudo systemctl enable --now ryme-server</code></pre>
 sudo RYME_DATA=/var/lib/ryme /usr/local/bin/ryme-server --unlock
 sudo RYME_DATA=/var/lib/ryme /usr/local/bin/ryme-server --drop 4
 sudo RYME_DATA=/var/lib/ryme /usr/local/bin/ryme-server --ban 0123456789abcdef
-sudo RYME_DATA=/var/lib/ryme /usr/local/bin/ryme-server --unban 0123456789abcdef</code></pre>
+sudo RYME_DATA=/var/lib/ryme /usr/local/bin/ryme-server --unban 0123456789abcdef
+sudo RYME_DATA=/var/lib/ryme /usr/local/bin/ryme-server --status</code></pre>
       <p>If the binary is in <code>~/.local/bin</code>, use that full path here too.</p>
-      <p><code>--lock</code> refuses new people. Someone already in can reconnect. <code>--unlock</code> opens the door again. <code>--drop</code> ends that session. The number is the <code>user_id</code> in the log. <code>--ban</code> refuses that card until <code>--unban</code>. The card is the 16 hex digits on the <code>admitted</code> line. It is a client-supplied id for this server, not a cryptographic identity.</p>
+      <p><code>--lock</code> refuses new people. Someone already in can reconnect. <code>--unlock</code> opens the door again. <code>--drop</code> ends that session. The number is the <code>user_id</code> in the log. <code>--ban</code> refuses that card until <code>--unban</code>. <code>--rotate</code> rotates the invite on a running server; <code>--status</code> prints the active roster. The card is the 16 hex digits on the <code>admitted</code> line. It is a client-supplied id for this server, not a cryptographic identity.</p>
       <h2>Firewall</h2>
       <pre><code>sudo ufw allow 1542/udp
 sudo ufw allow 1542/tcp</code></pre>
@@ -107,7 +115,13 @@ sudo ufw allow 1542/tcp</code></pre>
       <svg viewBox="0 0 300 300" aria-hidden="true"><path fill="#0b0c0e" stroke="#4a4e57" stroke-width="3" d="M 6 48 C 6 18 24 6 54 6 L 294 6 L 294 246 L 274 262 L 290 278 L 266 294 L 6 294 L 6 48 Z"/><circle cx="78" cy="36" r="2.4" fill="#e0e0e0" opacity="0.45"/><circle cx="214" cy="28" r="1.7" fill="#e0e0e0" opacity="0.32"/><circle cx="248" cy="64" r="2.1" fill="#e0e0e0" opacity="0.5"/><path fill="#e7e8eb" d="M 100 228 L 100 86 L 128 86 C 170 86 188 98 188 116 L 188 144 L 128 144 L 128 228 Z"/></svg>
       ryme
     </a>
-    <div>ryme.chat</div>
+    <div>
+      <a href="/compare">Compare</a>
+      · <a href="/docs/">Docs</a>
+      · <a href="/docs/raspberry-pi">Raspberry Pi</a>
+      · <a href="/docs/architecture">Architecture</a>
+      · <a href="https://github.com/elvonpiko/ryme">GitHub</a>
+    </div>
   </footer>
 </div>
 </body>

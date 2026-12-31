@@ -5,20 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0c0e">
 <title>Architecture — Ryme low-latency voice in Rust</title>
-<meta name="description" content="Inside Ryme: 48 kHz Opus, pure-Rust PBFDAF echo cancellation, RNNoise, lock-free rtrb rings, QUIC with TLS 1.3 fallback, wire protocol v2, and DSCP EF.">
+<meta name="description" content="Inside Ryme: 48 kHz Opus, pure-Rust PBFDAF echo cancellation, RNNoise, lock-free rtrb rings, QUIC/TLS 1.3 fallback, protocol v2, and DSCP EF.">
 <link rel="canonical" href="https://ryme.chat/docs/architecture">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Ryme">
 <meta property="og:url" content="https://ryme.chat/docs/architecture">
 <meta property="og:title" content="Architecture — Ryme low-latency voice in Rust">
-<meta property="og:description" content="Inside Ryme: 48 kHz Opus, pure-Rust PBFDAF echo cancellation, RNNoise, lock-free rtrb rings, QUIC with TLS 1.3 fallback, wire protocol v2, and DSCP EF.">
+<meta property="og:description" content="Inside Ryme: 48 kHz Opus, pure-Rust PBFDAF echo cancellation, RNNoise, lock-free rtrb rings, QUIC/TLS 1.3 fallback, protocol v2, and DSCP EF.">
 <meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Ryme low-latency Rust voice architecture diagram">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Architecture — Ryme low-latency voice in Rust">
-<meta name="twitter:description" content="Inside Ryme: 48 kHz Opus, pure-Rust PBFDAF echo cancellation, RNNoise, lock-free rtrb rings, QUIC with TLS 1.3 fallback, wire protocol v2, and DSCP EF.">
+<meta name="twitter:description" content="Inside Ryme: 48 kHz Opus, pure-Rust PBFDAF echo cancellation, RNNoise, lock-free rtrb rings, QUIC/TLS 1.3 fallback, protocol v2, and DSCP EF.">
 <meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
 <meta name="twitter:image:alt" content="Ryme low-latency Rust voice architecture diagram">
 <script type="application/ld+json">
@@ -27,7 +27,7 @@
   "@type": "TechArticle",
   "headline": "Ryme Architecture — Low-Latency Voice Chat in Rust",
   "url": "https://ryme.chat/docs/architecture",
-  "description": "Inside Ryme: 48 kHz Opus, pure-Rust PBFDAF echo cancellation, RNNoise, lock-free rtrb rings, QUIC with TLS 1.3 fallback, wire protocol v2, and DSCP EF.",
+  "description": "Inside Ryme: 48 kHz Opus, pure-Rust PBFDAF echo cancellation, RNNoise, lock-free rtrb rings, QUIC/TLS 1.3 fallback, protocol v2, and DSCP EF.",
   "about": "Audio DSP, QUIC transport, and lock-free voice forwarding in Rust",
   "breadcrumb": {
     "@type": "BreadcrumbList",
@@ -83,7 +83,7 @@
     <article class="prose wide" id="content">
       <p class="kicker">Engineering deep dive</p>
       <h1>Architecture</h1>
-      <p class="lede">Ryme strips real-time voice down to a deterministic Rust pipeline: lock-free audio rings, on-device echo cancellation and RNNoise, 48 kHz Opus datagrams over QUIC (with TLS 1.3 TCP fallback), and a server that forwards bytes without decoding or mixing.</p>
+      <p class="lede">TL;DR: Lock-free audio rings, local PBFDAF AEC + RNNoise, 48 kHz Opus over QUIC/TLS 1.3, and a zero-decode relay server.</p>
 
       <figure class="diagram">
         <svg viewBox="0 0 760 250" role="img" aria-label="Ryme voice pipeline from microphone capture through PBFDAF echo cancellation, RNNoise, Opus, QUIC or TLS 1.3 transport, lock-free server fanout, and listener jitter cushion">
@@ -95,17 +95,14 @@
               <path d="M 0 1 L 10 5 L 0 9 z" fill="#8d9199"/>
             </marker>
           </defs>
-          <!-- Group labels -->
           <text x="16" y="22" fill="#8d9199" font-size="11" font-family="Space Grotesk, sans-serif" letter-spacing="1">SENDER (CLIENT)</text>
           <text x="312" y="22" fill="#D9F078" font-size="11" font-family="Space Grotesk, sans-serif" letter-spacing="1">RYME-SERVER</text>
           <text x="498" y="22" fill="#8d9199" font-size="11" font-family="Space Grotesk, sans-serif" letter-spacing="1">LISTENER (CLIENT)</text>
 
-          <!-- Dashed zone boxes -->
           <rect x="10" y="32" width="268" height="206" rx="12" fill="none" stroke="#4a4e57" stroke-dasharray="4 4"/>
           <rect x="304" y="32" width="164" height="206" rx="12" fill="rgba(217,240,120,0.03)" stroke="rgba(217,240,120,0.45)" stroke-dasharray="4 4"/>
           <rect x="494" y="32" width="256" height="206" rx="12" fill="none" stroke="#4a4e57" stroke-dasharray="4 4"/>
 
-          <!-- Sender nodes -->
           <rect x="24" y="48" width="112" height="44" rx="8" fill="#0b0c0e" stroke="#6d727c"/>
           <text x="80" y="67" text-anchor="middle" fill="#e7e8eb" font-size="12" font-weight="700" font-family="Space Grotesk, sans-serif">Mic + rtrb</text>
           <text x="80" y="82" text-anchor="middle" fill="#8d9199" font-size="10" font-family="ui-monospace, monospace">sinc -&gt; 48 kHz</text>
@@ -126,7 +123,6 @@
           <text x="144" y="195" text-anchor="middle" fill="#e7e8eb" font-size="12" font-weight="700" font-family="Space Grotesk, sans-serif">QUIC (UDP) / TLS 1.3 (TCP)</text>
           <text x="144" y="210" text-anchor="middle" fill="#8d9199" font-size="10" font-family="ui-monospace, monospace">Port 1542 · DSCP EF · Pin</text>
 
-          <!-- Server nodes -->
           <rect x="320" y="64" width="132" height="52" rx="8" fill="#0b0c0e" stroke="#D9F078"/>
           <text x="386" y="85" text-anchor="middle" fill="#e7e8eb" font-size="12" font-weight="700" font-family="Space Grotesk, sans-serif">Validate &amp; Stamp</text>
           <text x="386" y="102" text-anchor="middle" fill="#8d9199" font-size="10" font-family="ui-monospace, monospace">v2 hdr · speaker u32</text>
@@ -136,7 +132,6 @@
           <text x="386" y="176" text-anchor="middle" fill="#D9F078" font-size="9.5" font-family="ui-monospace, monospace">RwLock&lt;Arc&lt;[Recip]&gt;&gt;</text>
           <text x="386" y="189" text-anchor="middle" fill="#8d9199" font-size="9.5" font-family="ui-monospace, monospace">no decode / no mix</text>
 
-          <!-- Listener nodes -->
           <rect x="508" y="48" width="108" height="44" rx="8" fill="#0b0c0e" stroke="#6d727c"/>
           <text x="562" y="67" text-anchor="middle" fill="#e7e8eb" font-size="12" font-weight="700" font-family="Space Grotesk, sans-serif">Jitter Cushion</text>
           <text x="562" y="82" text-anchor="middle" fill="#D9F078" font-size="10" font-family="ui-monospace, monospace">10 ms floor</text>
@@ -157,7 +152,6 @@
           <text x="622" y="195" text-anchor="middle" fill="#e7e8eb" font-size="12" font-weight="700" font-family="Space Grotesk, sans-serif">Control Stream (postcard)</text>
           <text x="622" y="210" text-anchor="middle" fill="#8d9199" font-size="10" font-family="ui-monospace, monospace">Hello / Join / Chat / Mute</text>
 
-          <!-- Flow arrows -->
           <path d="M 136 70 L 150 70" stroke="#D9F078" stroke-width="1.5" marker-end="url(#arr)"/>
           <path d="M 208 92 L 208 102 L 80 102 L 80 110" fill="none" stroke="#D9F078" stroke-width="1.5" marker-end="url(#arr)"/>
           <path d="M 136 134 L 150 134" stroke="#D9F078" stroke-width="1.5" marker-end="url(#arr)"/>
@@ -170,90 +164,53 @@
           <path d="M 616 134 L 626 134" stroke="#D9F078" stroke-width="1.5" marker-end="url(#arr)"/>
           <path d="M 452 198 L 506 198" stroke="#8d9199" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arr-muted)"/>
         </svg>
-        <figcaption>Voice and control share one encrypted connection (QUIC or TLS 1.3 TCP on port 1542) and nothing else. Audio never blocks on locks or allocates on the hot callback path.</figcaption>
+        <figcaption>One encrypted port carries voice and control. Audio callbacks never block on mutexes or allocate on the hot path.</figcaption>
       </figure>
 
-      <h2>1. Lock-free audio threads &amp; DSP conditioning</h2>
-      <p>OS audio callbacks (ALSA on Linux, <code>cpal</code> on Windows and macOS) push and pull samples through lock-free single-producer, single-consumer ring buffers (<code>rtrb</code>). Neither callback takes a mutex or hits the network.</p>
-      <p>Hardware running at 44.1 kHz, 96 kHz, or 16 kHz is converted to the internal 48 kHz mono pipeline using a windowed-sinc resampler rather than linear interpolation, preventing high-frequency aliasing. A 70 Hz biquad high-pass filter strips desk thumps and fan rumble, and a look-ahead peak limiter (ceiling 0.9, 1 ms steps) keeps loud voices from hard-clipping.</p>
-
-      <h2>2. Pure-Rust PBFDAF acoustic echo cancellation</h2>
-      <p>To prevent speaker bleed from looping back into a room, Ryme includes a pure-Rust Partitioned Block Frequency-Domain Adaptive Filter (PBFDAF) acoustic echo canceller:</p>
+      <h2>Audio &amp; DSP pipeline</h2>
       <ul>
-        <li>Tracks the far-end playback reference fed from the local speaker mix.</li>
-        <li>Uses double-talk detection (DTD) to freeze adaptation when both sides speak at once, avoiding filter divergence.</li>
-        <li>Applies residual echo suppression (RES) to attenuate nonlinear room reflections that linear filtering leaves behind.</li>
+        <li><strong>Lock-free I/O:</strong> ALSA (Linux) and <code>cpal</code> (Windows/macOS) exchange samples via <code>rtrb</code> SPSC rings.</li>
+        <li><strong>Resampling &amp; conditioning:</strong> Windowed-sinc conversion to 48 kHz mono, 70 Hz biquad high-pass filter, look-ahead peak limiter (ceiling 0.9, 1 ms steps).</li>
+        <li><strong>PBFDAF AEC:</strong> 18-partition (180 ms) tail with a 520 ms render ring and 0–400 ms coarse bulk delay estimator, double-talk detection (DTD), and residual echo suppression (RES) for nonlinear speaker distortion.</li>
+        <li><strong>RNNoise:</strong> Continuous on-device <code>nnnoiseless</code> on 10 ms (480-sample) frames with <code>Off</code>, <code>Balanced</code>, and <code>Strong</code> modes.</li>
+        <li><strong>Opus &amp; jitter cushion:</strong> Bundled Opus 1.3.1 (<code>opusic-sys</code>) in <code>10 ms</code> or <code>20 ms</code> frames; per-speaker adaptive cushion with a <code>10 ms</code> floor and Opus PLC on loss.</li>
       </ul>
 
-      <h2>3. Continuous RNNoise suppression</h2>
-      <p>Noise removal runs locally via <code>nnnoiseless</code> (a pure-Rust RNNoise port) directly on 10 ms (480-sample) frames. Running continuously with three modes—<strong>Off</strong>, <strong>Balanced</strong>, and <strong>Strong</strong>—keeps fan hum, mechanical keyboards, and hiss out of the mix without clipping quiet word starts or abruptly cutting room tone.</p>
-
-      <h2>4. 48 kHz Opus &amp; 14-byte wire protocol v2</h2>
-      <p>Speech is encoded with bundled Opus 1.3.1 (<code>opusic-sys</code>) at 48 kHz in either <strong>20 ms</strong> standard frames or <strong>10 ms</strong> ultra-low-latency frames. Every voice packet carries a fixed 14-byte header (<code>VOICE_VERSION = 2</code>) in front of the Opus payload (max 1,000 bytes):</p>
+      <h2>14-byte wire protocol v2</h2>
+      <p>Every voice packet puts a fixed 14-byte header (<code>VOICE_VERSION = 2</code>) before the Opus payload (max <code>1,000 B</code>). Handshakes check <code>PROTOCOL_VERSION = 2</code>—not app patch strings.</p>
       <div class="table-wrap">
         <table class="cmp specs-compact">
           <thead>
-            <tr>
-              <th>Bytes</th>
-              <th>Field</th>
-              <th>Purpose</th>
-            </tr>
+            <tr><th>Bytes</th><th>Field</th><th>Purpose</th></tr>
           </thead>
           <tbody>
-            <tr>
-              <td><code>0</code></td>
-              <td>version (<code>u8</code>)</td>
-              <td>Wire protocol version (<code>2</code>). Decoupled from app patch/UI releases.</td>
-            </tr>
-            <tr>
-              <td><code>1..5</code></td>
-              <td>speaker (<code>u32</code> LE)</td>
-              <td>Overwritten by the server on arrival; prevents speaker spoofing.</td>
-            </tr>
-            <tr>
-              <td><code>5..9</code></td>
-              <td>seq (<code>u32</code> LE)</td>
-              <td>Monotonic packet counter for loss detection.</td>
-            </tr>
-            <tr>
-              <td><code>9..13</code></td>
-              <td>timestamp (<code>u32</code> LE)</td>
-              <td>Capture sample clock at 48 kHz (keeps advancing during silence).</td>
-            </tr>
-            <tr>
-              <td><code>13</code></td>
-              <td>flags (<code>u8</code>)</td>
-              <td><code>VOICE_ENCRYPTED</code> (reserved), <code>VOICE_LAST</code> (end of talkspurt), <code>VOICE_EARLY</code> (pre-roll).</td>
-            </tr>
+            <tr><td><code>0</code></td><td>version (<code>u8</code>)</td><td>Wire protocol version (<code>2</code>)</td></tr>
+            <tr><td><code>1..5</code></td><td>speaker (<code>u32</code> LE)</td><td>Stamped by server on arrival (prevents spoofing)</td></tr>
+            <tr><td><code>5..9</code></td><td>seq (<code>u32</code> LE)</td><td>Monotonic sequence number for loss detection</td></tr>
+            <tr><td><code>9..13</code></td><td>timestamp (<code>u32</code> LE)</td><td>48 kHz capture clock (advances during silence)</td></tr>
+            <tr><td><code>13</code></td><td>flags (<code>u8</code>)</td><td><code>VOICE_ENCRYPTED</code> (reserved), <code>VOICE_LAST</code>, <code>VOICE_EARLY</code></td></tr>
           </tbody>
         </table>
       </div>
-      <p>Control messages (<code>Hello</code>, <code>Join</code>, <code>Leave</code>, <code>Chat</code>, <code>Mute</code>, <code>Deafen</code>, <code>Ping</code>, <code>Probe</code>, <code>Logout</code>) travel on a separate reliable length-prefixed <code>postcard</code> stream. Because clients and servers check wire protocol v2 rather than exact crate version strings, patch and UI releases stay interoperable.</p>
+      <p>Control frames (<code>Hello</code>, <code>Join</code>, <code>Leave</code>, <code>Chat</code>, <code>Mute</code>, <code>Deafen</code>, <code>Ping</code>, <code>Logout</code>) ride a separate length-prefixed <code>postcard</code> stream.</p>
 
-      <h2>5. Adaptive jitter cushion (10 ms floor)</h2>
-      <p>Each listener maintains an independent adaptive cushion per speaker based on arrival variance (not clock offset). Packets that arrive inside the cushion play smoothly; gaps trigger Opus packet-loss concealment before fading to silence. If a burst pushes playback behind, time is reclaimed gradually so speech stays anchored to the talker. On clean LANs or nearby VPS links, the adaptive floor drops down to <strong>10 ms</strong>.</p>
-
-      <h2>6. QUIC datagrams, TLS 1.3 TCP fallback &amp; DSCP EF</h2>
+      <h2>Transport, pinning &amp; QoS</h2>
       <ul>
-        <li><strong>Same port, two transports:</strong> The server listens on UDP and TCP <code>1542</code> with the same self-signed certificate.</li>
-        <li><strong>300 ms race:</strong> The client starts a QUIC handshake (<code>quinn</code> + <code>rustls</code>) immediately. If it has not completed after 300 ms, TLS 1.3 over TCP races in parallel.</li>
-        <li><strong>Probe-verified switch:</strong> Even if TCP connects first, Ryme keeps sending <code>RYMEPRB1</code> datagram probes and switches voice to QUIC only once a probe round-trips successfully.</li>
-        <li><strong>DSCP EF QoS:</strong> Voice sockets mark packets with Expedited Forwarding (<code>0xB8</code>, PHB 46) on both UDP and TCP on a best-effort basis so QoS-aware routers prioritize live speech over bulk downloads.</li>
+        <li><strong>300 ms race:</strong> QUIC datagrams (<code>quinn</code> + <code>rustls</code>) on UDP <code>1542</code>; TLS 1.3 TCP joins in parallel after 300 ms on the same port and cert.</li>
+        <li><strong>Probe-verified promotion:</strong> Connections starting on TCP keep sending <code>RYMEPRB1</code> UDP probes and switch only after a reply round-trips.</li>
+        <li><strong>DSCP EF (<code>0xB8</code>):</strong> Set best-effort on UDP and TCP voice sockets for router QoS prioritization.</li>
+        <li><strong>Invite fragment:</strong> <code>https://ryme.chat/#host:port/&lt;86-char-base64url&gt;</code> packs the 32-byte cert SHA-256 and 32-byte rotatable admission token. Fragments never leave the browser.</li>
       </ul>
 
-      <h2>7. Certificate-pinned invite links</h2>
-      <p>Every server prints one link:</p>
-      <pre><code>https://ryme.chat/#host:port/&lt;86-char-base64url&gt;</code></pre>
-      <p>The 86-character token packs two 32-byte values: the SHA-256 fingerprint of the server&rsquo;s certificate (answering <em>which server</em>) and a rotatable admission token (answering <em>who may enter</em>). Because both live in the URL fragment after <code>#</code>, browsers never send them to <code>ryme.chat</code>. No certificate authority or client cert wizard is needed.</p>
+      <h2>Server relay &amp; limits</h2>
+      <ul>
+        <li><strong>Lock-free fanout:</strong> Validates the 14 B header, stamps <code>user_id</code>, and reads <code>RwLock&lt;HashMap&lt;u32, Arc&lt;[Recipient]&gt;&gt;&gt;</code>—mutations swap snapshots; packets never wait on hub state locks.</li>
+        <li><strong>Default limits:</strong> <code>MAX_PEOPLE = 32</code>, <code>MAX_ROOMS = 16</code>, <code>MAX_CONNECTIONS = 64</code>, <code>MAX_PER_IP_CONNECTIONS = 32</code>, <code>MAX_PER_IP_HANDSHAKES = 16</code>.</li>
+        <li><strong>Tunable workers:</strong> <code>RYME_WORKERS</code> (1–64; lean auto default 1–4).</li>
+      </ul>
 
-      <h2>8. Lock-free server voice fanout</h2>
-      <p><code>ryme-server</code> never decodes, resamples, or mixes audio. On the hot voice path, the server checks the 14-byte header, overwrites bytes <code>1..5</code> with the authenticated session&rsquo;s <code>user_id</code>, and reads a snapshot of room recipients stored in <code>RwLock&lt;HashMap&lt;u32, Arc&lt;[Recipient]&gt;&gt;&gt;</code>. Mutations (joins, leaves, mutes) swap the map with fresh <code>Arc</code> slices; steady-state packet forwarding takes only a read handle and avoids blocking on hub state locks.</p>
-      <p>Default limits keep small boxes predictable: <code>MAX_PEOPLE = 32</code>, <code>MAX_ROOMS = 16</code>, bounded per-IP handshake slots, and configurable Tokio worker threads via <code>RYME_WORKERS</code>. See <a href="/docs/raspberry-pi">Raspberry Pi guide</a> for running <code>bench/measure.sh</code>.</p>
-
-      <h2>9. Security &amp; privacy boundaries</h2>
       <div class="callout note">
-        <p><strong>Server-terminated TLS 1.3 (not E2EE):</strong> The QUIC or TCP connection is encrypted between each client and your server using the pinned certificate. The server terminates that transport layer to validate headers, stamp speaker IDs, and route packets by room. Participants are not end-to-end encrypted to each other; the <code>VOICE_ENCRYPTED</code> flag bit is reserved for potential future work.</p>
-        <p><strong>Moderation cards:</strong> <code>--ban &lt;card&gt;</code> blocks a client-supplied 64-bit ID derived per server. It is a convenience moderation handle, not a cryptographic identity. <code>--new-invite</code> rotates the admission token while keeping existing connected sessions online.</p>
+        <p><strong>Security boundary:</strong> Transport is server-terminated TLS 1.3 pinned by the invite—no relay or CA in the middle, and no decoded or recorded audio, but participants are <em>not</em> end-to-end encrypted to each other. <code>VOICE_ENCRYPTED</code> is reserved.</p>
       </div>
     </article>
   </div>
@@ -265,9 +222,10 @@
     <div>
       <a href="/compare">Compare</a>
       · <a href="/docs/">Docs</a>
-      · <a href="/docs/raspberry-pi">Raspberry Pi</a>
       · <a href="/docs/architecture">Architecture</a>
       · <a href="https://github.com/elvonpiko/ryme">GitHub</a>
+      · <a href="https://github.com/elvonpiko/ryme/releases">Releases</a>
+      · <a href="https://github.com/elvonpiko/ryme/blob/main/LICENSE">MIT</a>
     </div>
   </footer>
 </div>

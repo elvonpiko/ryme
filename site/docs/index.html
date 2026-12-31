@@ -5,22 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0c0e">
 <title>Docs — Ryme self-hosted voice chat</title>
-<meta name="description" content="Documentation for Ryme, a lightweight self-hosted voice chat in Rust. Deploy with Docker or a binary, run on Raspberry Pi, and inspect the architecture.">
+<meta name="description" content="Documentation for Ryme, a minimal self-hosted voice chat in Rust. Install the server or Docker, configure networking, and read the architecture.">
 <link rel="canonical" href="https://ryme.chat/docs/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Ryme">
 <meta property="og:url" content="https://ryme.chat/docs/">
 <meta property="og:title" content="Docs — Ryme self-hosted voice chat">
-<meta property="og:description" content="Documentation for Ryme, a lightweight self-hosted voice chat in Rust. Deploy with Docker or a binary, run on Raspberry Pi, and inspect the architecture.">
+<meta property="og:description" content="Documentation for Ryme, a minimal self-hosted voice chat in Rust. Install the server or Docker, configure networking, and read the architecture.">
 <meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Ryme, lightweight self-hosted voice chat stripped to the wire">
+<meta property="og:image:alt" content="Ryme, minimal self-hosted voice chat in Rust">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Docs — Ryme self-hosted voice chat">
-<meta name="twitter:description" content="Documentation for Ryme, a lightweight self-hosted voice chat in Rust. Deploy with Docker or a binary, run on Raspberry Pi, and inspect the architecture.">
+<meta name="twitter:description" content="Documentation for Ryme, a minimal self-hosted voice chat in Rust. Install the server or Docker, configure networking, and read the architecture.">
 <meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
-<meta name="twitter:image:alt" content="Ryme, voice chat stripped to the wire">
+<meta name="twitter:image:alt" content="Ryme, minimal self-hosted voice chat in Rust">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -63,55 +63,52 @@
       <a href="/compare">Compare</a>
     </aside>
     <article class="prose" id="content">
-      <h1>Introduction</h1>
-      <p class="lede">Talking to a few people should not need an account, a channel tree, or a browser dressed up as an app.</p>
-      <p>Ryme is one Rust server binary and one native Slint client. The person who runs the server shares a single invite. Everyone else downloads the client, picks a name, and joins.</p>
+      <h1>Docs</h1>
+      <p class="lede">TL;DR: One Rust server binary, one native Slint client, one invite link—no accounts, no DB, no Electron.</p>
       <h2>What it is</h2>
       <ul>
-        <li>Audio is 48 kHz Opus (10 ms ultra-low-latency or 20 ms standard). The server forwards encoded packets without decoding or mixing them.</li>
-        <li>Pure-Rust PBFDAF acoustic echo cancellation and on-device RNNoise (Off, Balanced, Strong) run locally on the client.</li>
-        <li>The call uses QUIC datagrams on UDP port 1542 with DSCP EF QoS, so one lost packet does not stall the next.</li>
-        <li>If QUIC has not finished after 300 ms, the client also races TLS 1.3 over TCP on the exact same port and certificate.</li>
-        <li>The invite pins that certificate—no account and no certificate authority. Encryption terminates at your server (not end-to-end encrypted between participants).</li>
+        <li>48 kHz Opus voice (10 ms or 20 ms frames); server forwards bytes without decoding.</li>
+        <li>Local acoustic echo cancellation and RNNoise (<code>Off</code> / <code>Balanced</code> / <code>Strong</code>).</li>
+        <li>QUIC datagrams on UDP 1542; TLS 1.3 TCP fallback on port 1542 after 300 ms.</li>
+        <li>Invite fragment pins the server cert; server-terminated TLS 1.3, not E2EE.</li>
+        <li>Wire protocol v2 stays compatible across patch and UI releases.</li>
       </ul>
-      <h2>Start</h2>
-      <p>On a Linux machine with a public address, Docker is the short path. Open UDP and TCP 1542, then:</p>
+      <h2>Quick start (Docker)</h2>
+      <p>Open UDP and TCP <code>1542</code>, then run:</p>
       <pre><code>mkdir ryme &amp;&amp; cd ryme
 curl -fsSL https://ryme.chat/compose.yaml -o compose.yaml
 printf 'RYME_PUBLIC=203.0.113.4:1542\n' &gt; .env
 docker compose up -d
 docker compose logs ryme</code></pre>
-      <p>The log prints one line:</p>
-      <pre><code>https://ryme.chat/#203.0.113.4/…</code></pre>
-      <p>Click that, or paste it into the client, pick a name, and join. The part after <code>#</code> stays in the browser. A new server opens Room 1 and Room 2 (edit the <code>channels</code> file to rename them). Clients and servers stay compatible across patch and UI releases as long as they share wire protocol v2.</p>
+      <p>Share the printed <code>https://ryme.chat/#…</code> link. Fresh servers create <code>Room 1</code> and <code>Room 2</code>.</p>
       <h2>Guides</h2>
       <div class="card-grid">
-        <a class="mini-card" href="/docs/raspberry-pi">
-          <strong>Raspberry Pi guide</strong>
-          <span>Zero 2W, Pi 4, and Pi 5 setup with systemd limits, ufw/nftables, DuckDNS, and benchmarking.</span>
-        </a>
-        <a class="mini-card" href="/docs/architecture">
-          <strong>Architecture deep dive</strong>
-          <span>Opus framing, PBFDAF AEC, RNNoise, rtrb rings, QUIC/TLS race, and lock-free fanout.</span>
-        </a>
-        <a class="mini-card" href="/compare">
-          <strong>Compare alternatives</strong>
-          <span>Honest side-by-side breakdown of Ryme vs Mumble, TeamSpeak, and Discord.</span>
-        </a>
         <a class="mini-card" href="/docs/server">
-          <strong>Binary server install</strong>
-          <span>Ed25519-verified installer, environment variables, rooms, and moderation commands.</span>
+          <strong>Binary server</strong>
+          <span>Install, env vars, systemd, rooms, moderation, and <code>/health</code>.</span>
         </a>
         <a class="mini-card" href="/docs/docker">
           <strong>Docker &amp; playit</strong>
-          <span>Compose deployment, CGNAT tunnels, volume backups, and version upgrades.</span>
+          <span>Compose setup, CGNAT tunnels, backups, and upgrades.</span>
         </a>
         <a class="mini-card" href="/docs/clients">
           <strong>Desktop clients</strong>
-          <span>Windows, macOS, and Linux installs, push-to-talk, audio modes, and known limits.</span>
+          <span>Windows, macOS, and Linux installs, settings, and limits.</span>
+        </a>
+        <a class="mini-card" href="/docs/reach">
+          <strong>Network</strong>
+          <span>Port 1542, QUIC/TLS race, firewalls, and <code>--probe</code>.</span>
+        </a>
+        <a class="mini-card" href="/docs/raspberry-pi">
+          <strong>Raspberry Pi</strong>
+          <span>Zero 2W, Pi 4, and Pi 5 with systemd limits and DDNS.</span>
+        </a>
+        <a class="mini-card" href="/docs/architecture">
+          <strong>Architecture</strong>
+          <span>PBFDAF AEC, RNNoise, 14 B wire header, and lock-free fanout.</span>
         </a>
       </div>
-      <p class="fine" style="margin-top:24px;">Space Grotesk is used under the SIL Open Font License (<a href="/fonts/SpaceGrotesk-OFL.txt">SpaceGrotesk-OFL.txt</a>). The bundled Opus codec is 1.3.1.</p>
+      <p class="fine" style="margin-top:24px;">Font: Space Grotesk (<a href="/fonts/SpaceGrotesk-OFL.txt">OFL</a>). Bundled codec: Opus 1.3.1.</p>
     </article>
   </div>
   <footer>
@@ -122,9 +119,10 @@ docker compose logs ryme</code></pre>
     <div>
       <a href="/compare">Compare</a>
       · <a href="/docs/">Docs</a>
-      · <a href="/docs/raspberry-pi">Raspberry Pi</a>
       · <a href="/docs/architecture">Architecture</a>
       · <a href="https://github.com/elvonpiko/ryme">GitHub</a>
+      · <a href="https://github.com/elvonpiko/ryme/releases">Releases</a>
+      · <a href="https://github.com/elvonpiko/ryme/blob/main/LICENSE">MIT</a>
     </div>
   </footer>
 </div>

@@ -5,22 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0c0e">
 <title>Docker — Ryme</title>
-<meta name="description" content="Run ryme-server in Docker Compose with one volume and UDP/TCP port 1542. Covers public IPs, custom domains, playit tunnels, upgrades, and backups.">
+<meta name="description" content="Run ryme-server in Docker Compose with one volume and UDP/TCP port 1542. Covers public IPs, domains, playit tunnels, upgrades, and backups.">
 <link rel="canonical" href="https://ryme.chat/docs/docker">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Ryme">
 <meta property="og:url" content="https://ryme.chat/docs/docker">
 <meta property="og:title" content="Docker — Ryme">
-<meta property="og:description" content="Run ryme-server in Docker Compose with one volume and UDP/TCP port 1542. Covers public IPs, custom domains, playit tunnels, upgrades, and backups.">
+<meta property="og:description" content="Run ryme-server in Docker Compose with one volume and UDP/TCP port 1542. Covers public IPs, domains, playit tunnels, upgrades, and backups.">
 <meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Ryme, lightweight self-hosted voice chat stripped to the wire">
+<meta property="og:image:alt" content="Ryme, minimal self-hosted voice chat in Rust">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Docker — Ryme">
-<meta name="twitter:description" content="Run ryme-server in Docker Compose with one volume and UDP/TCP port 1542. Covers public IPs, custom domains, playit tunnels, upgrades, and backups.">
+<meta name="twitter:description" content="Run ryme-server in Docker Compose with one volume and UDP/TCP port 1542. Covers public IPs, domains, playit tunnels, upgrades, and backups.">
 <meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
-<meta name="twitter:image:alt" content="Ryme, voice chat stripped to the wire">
+<meta name="twitter:image:alt" content="Ryme, minimal self-hosted voice chat in Rust">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -64,50 +64,48 @@
     </aside>
     <article class="prose" id="content">
       <h1>Docker</h1>
-      <p class="lede">Pull the image and start. Friends still download the client from this site.</p>
-      <p>The image is <a href="https://github.com/elvonpiko/ryme/pkgs/container/ryme-server">ghcr.io/elvonpiko/ryme-server</a>. <code>0.2.0</code> is this release. It listens on UDP and TCP 1542, and it does not keep running as root. The invite stays in a volume. Open both protocols on the router and the cloud firewall. A TCP connection alone cannot show that UDP failed.</p>
-      <h2>A public address</h2>
-      <p>Use the machine’s IP, or a domain that points at it. Open <a href="/docs/reach">UDP and TCP 1542</a>, then:</p>
+      <p class="lede">TL;DR: Multi-arch image (<a href="https://github.com/elvonpiko/ryme/pkgs/container/ryme-server">ghcr.io/elvonpiko/ryme-server:0.2.0</a>), non-root, one volume, UDP + TCP <code>1542</code>.</p>
+
+      <h2>Public IP or domain</h2>
+      <p>Open <a href="/docs/reach">UDP and TCP 1542</a>, then:</p>
       <pre><code>mkdir ryme &amp;&amp; cd ryme
 curl -fsSL https://ryme.chat/compose.yaml -o compose.yaml
 printf 'RYME_PUBLIC=203.0.113.4:1542\n' &gt; .env
 docker compose up -d
 docker compose logs ryme</code></pre>
-      <p>Copy the <code>https://ryme.chat/#…</code> line from the log. To print a domain instead of the IP, change <code>RYME_PUBLIC</code> in <code>.env</code> and start again. The certificate stays.</p>
-      <pre><code>printf 'RYME_PUBLIC=voice.example:1542\n' &gt; .env
-docker compose up -d</code></pre>
-      <h2>No public address</h2>
-      <p>A Pi at home, or a network that cannot take an inbound port, can use playit. Create an agent secret first. Friends do not install playit.</p>
+      <p>Swap <code>RYME_PUBLIC</code> to a DNS-only domain anytime and run <code>docker compose up -d</code>; the cert stays intact.</p>
+
+      <h2>Behind CGNAT (playit)</h2>
       <pre><code>curl -fsSL https://ryme.chat/compose.playit.yaml -o compose.yaml
-printf 'PLAYIT_SECRET_KEY=your-secret\n' &gt; .env
-docker compose up -d</code></pre>
-      <p>Add a UDP tunnel and a TCP tunnel. Local address <code>127.0.0.1</code>, local port <code>1542</code>. An invite can name one host and one port. If playit gives the two tunnels different public ports, the automatic fallback cannot use both. A machine that publishes UDP and TCP on the same public port is the path that fails over by itself.</p>
-      <pre><code>printf 'PLAYIT_SECRET_KEY=your-secret\nRYME_PUBLIC=name.ply.gg:12345\n' &gt; .env
+printf 'PLAYIT_SECRET_KEY=your-secret\nRYME_PUBLIC=name.ply.gg:12345\n' &gt; .env
 docker compose up -d
 docker compose logs ryme</code></pre>
-      <h2>Rooms and a new invite</h2>
-      <p>The volume holds a <code>channels</code> file next to the key. One room name per line. A new volume starts with Room 1 and Room 2. Restart after you edit the file.</p>
-      <p>To retire a leaked link, run once with <code>--new-invite</code>. Old links stop. The certificate stays, and the log prints the new link.</p>
-      <p>The same container can refuse a guest. The server has to be up. <code>--lock</code> refuses new people, and someone already in can reconnect. <code>--drop</code> ends the session whose <code>user_id</code> is in the log. The card is the 16 hex digits on that <code>admitted</code> line. It is a client-supplied id for this server, not a cryptographic identity. <code>--ban</code> refuses that card until <code>--unban</code>. <code>--new-invite</code> retires the old link and leaves people already connected in place.</p>
+      <p>Add one UDP tunnel and one TCP tunnel pointing to <code>127.0.0.1:1542</code>. Caveat: automatic fallback needs both protocols on the same public port.</p>
+
+      <h2>Manage &amp; moderate</h2>
+      <ul>
+        <li>Rooms live in <code>channels</code> inside the volume (one per line; restart to reload).</li>
+        <li>Host commands run against the live container:</li>
+      </ul>
       <pre><code>docker compose exec ryme ryme-server --lock
 docker compose exec ryme ryme-server --drop 4
-docker compose exec ryme ryme-server --ban 0123456789abcdef</code></pre>
-      <pre><code>docker compose stop
-docker compose run --rm --service-ports ryme --new-invite
-docker compose up -d</code></pre>
-      <h2>Upgrade and backup</h2>
-      <p>Clients and servers stay compatible across patch and UI releases as long as they share wire protocol v2. To update the container, put the new tag in <code>compose.yaml</code>, then:</p>
-      <pre><code>docker compose pull
-docker compose up -d</code></pre>
-      <p>The volume holds the certificate, invite, host key, and rooms. Stop the server and copy that volume. If this directory is named <code>ryme</code>, the volume is <code>ryme_ryme-data</code>.</p>
-      <pre><code>docker compose stop
+docker compose exec ryme ryme-server --ban 0123456789abcdef
+docker compose exec ryme ryme-server --rotate</code></pre>
+
+      <h2>Upgrade &amp; backup</h2>
+      <pre><code># Upgrade (update tag in compose.yaml first)
+docker compose pull &amp;&amp; docker compose up -d
+
+# Backup volume
+docker compose stop
 docker run --rm -v ryme_ryme-data:/from -v "$PWD":/to alpine tar -C /from -czf /to/ryme-data.tgz .
-docker compose start</code></pre>
-      <p>To restore, stop the server, replace the volume contents from that archive, and start again.</p>
-      <pre><code>docker compose stop
+docker compose start
+
+# Restore volume
+docker compose stop
 docker run --rm -v ryme_ryme-data:/to -v "$PWD":/from alpine tar -C /to -xzf /from/ryme-data.tgz
 docker compose start</code></pre>
-      <p>The <a href="https://github.com/elvonpiko/ryme/blob/v0.2.0/Dockerfile">Dockerfile</a> is the recipe the image uses. Anyone who can read <code>key.der</code> can pretend to be the server. Leave the volume on this machine. On low-RAM boards like a Pi Zero 2W, see the <a href="/docs/raspberry-pi">Raspberry Pi guide</a> for the native binary option.</p>
+      <p class="fine">Keep <code>key.der</code> private—anyone with it can impersonate your server. See the <a href="https://github.com/elvonpiko/ryme/blob/v0.2.0/Dockerfile">Dockerfile</a> for the build recipe.</p>
     </article>
   </div>
   <footer>
@@ -118,9 +116,10 @@ docker compose start</code></pre>
     <div>
       <a href="/compare">Compare</a>
       · <a href="/docs/">Docs</a>
-      · <a href="/docs/raspberry-pi">Raspberry Pi</a>
       · <a href="/docs/architecture">Architecture</a>
       · <a href="https://github.com/elvonpiko/ryme">GitHub</a>
+      · <a href="https://github.com/elvonpiko/ryme/releases">Releases</a>
+      · <a href="https://github.com/elvonpiko/ryme/blob/main/LICENSE">MIT</a>
     </div>
   </footer>
 </div>

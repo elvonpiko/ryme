@@ -5,22 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0c0e">
 <title>Desktop clients — Ryme</title>
-<meta name="description" content="Download the native Ryme voice chat client for Windows, macOS, and Linux. Built in Rust and Slint with RNNoise, echo cancellation, and 10 ms latency.">
+<meta name="description" content="Download the native Ryme voice chat client for Windows, macOS, and Linux. Built in Rust and Slint with echo cancellation, RNNoise, and 10 ms Opus.">
 <link rel="canonical" href="https://ryme.chat/docs/clients">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Ryme">
 <meta property="og:url" content="https://ryme.chat/docs/clients">
 <meta property="og:title" content="Desktop clients — Ryme">
-<meta property="og:description" content="Download the native Ryme voice chat client for Windows, macOS, and Linux. Built in Rust and Slint with RNNoise, echo cancellation, and 10 ms latency.">
+<meta property="og:description" content="Download the native Ryme voice chat client for Windows, macOS, and Linux. Built in Rust and Slint with echo cancellation, RNNoise, and 10 ms Opus.">
 <meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Ryme, lightweight self-hosted voice chat stripped to the wire">
+<meta property="og:image:alt" content="Ryme, minimal self-hosted voice chat in Rust">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Desktop clients — Ryme">
-<meta name="twitter:description" content="Download the native Ryme voice chat client for Windows, macOS, and Linux. Built in Rust and Slint with RNNoise, echo cancellation, and 10 ms latency.">
+<meta name="twitter:description" content="Download the native Ryme voice chat client for Windows, macOS, and Linux. Built in Rust and Slint with echo cancellation, RNNoise, and 10 ms Opus.">
 <meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
-<meta name="twitter:image:alt" content="Ryme, voice chat stripped to the wire">
+<meta name="twitter:image:alt" content="Ryme, minimal self-hosted voice chat in Rust">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -64,28 +64,64 @@
     </aside>
     <article class="prose" id="content">
       <h1>Desktop clients</h1>
-      <p class="lede">Native Rust + Slint desktop app—no embedded browser or Electron. Release 0.2.0. Clients stay compatible with servers sharing wire protocol v2 across patch and UI updates. Windows 10+ (64-bit), macOS 12+, and Linux x86_64 (Debian, Ubuntu, Arch).</p>
+      <p class="lede">TL;DR: Native Rust + Slint app (no Electron), release <code>0.2.0</code>, wire protocol v2.</p>
+
       <h2>Install</h2>
-      <p id="windows">Windows. The setup is <a href="https://github.com/elvonpiko/ryme/releases/latest/download/Ryme-Setup-x64.exe">Ryme-Setup-x64.exe</a>.</p>
-      <p id="linux">Linux, x86_64. Debian and Arch are separate files.</p>
-      <p>Install the <a href="https://github.com/elvonpiko/ryme/releases/latest/download/ryme-amd64.deb">Debian package</a>:</p>
-      <pre><code>sudo apt install ./ryme-amd64.deb</code></pre>
-      <p>Install the <a href="https://github.com/elvonpiko/ryme/releases/latest/download/ryme-x86_64.pkg.tar.zst">Arch package</a>:</p>
-      <pre><code>sudo pacman -U ryme-x86_64.pkg.tar.zst</code></pre>
-      <p id="macos">Mac. Apple silicon and Intel are separate files. <a href="https://github.com/elvonpiko/ryme/releases/latest/download/Ryme-mac-arm64.dmg">Apple silicon</a> and <a href="https://github.com/elvonpiko/ryme/releases/latest/download/Ryme-mac-intel.dmg">Intel</a>. Open the disk image and move Ryme to Applications.</p>
-      <h2>Join</h2>
-      <p>Click the <code>https://ryme.chat/#…</code> invite, or paste it, type the name people should see, and press Join. The page opens the app. The client connects, shows every room, and waits. Click the room you want, even when the server has only one. There is no saved list of old invites. If the link changes, paste the new one.</p>
-      <p><img src="/app.png?v=20261227" width="384" height="290" alt="Ryme after connecting, showing the room list"></p>
-      <p>Mute and deafen are in the window. Closing the window leaves Ryme in the tray. Settings shows Server RTT while a call is up: lime at or under 80 ms, rose above that, and stale when updates stop. The update check is a button in Settings. It is not a background poll, and Ryme makes no telemetry calls. A newer signed release is offered, then the client asks before it restarts.</p>
-      <p>Push-to-talk is one letter, V unless you choose another. Windows can see that key in other apps. Linux and macOS see it while Ryme is focused (Linux also reads the keyboard device when permissions allow; Wayland sessions often restrict it). Leave push-to-talk off and the microphone stays open while Ryme is running, including from the tray.</p>
-      <p>Audio processing runs locally: 48 kHz Opus in 10 ms ultra-low-latency or 20 ms standard frame modes, pure-Rust PBFDAF acoustic echo cancellation with double-talk detection and residual echo suppression, and continuous RNNoise suppression (Off, Balanced, or Strong). Details are on the <a href="/docs/architecture">Architecture</a> page.</p>
+      <div class="table-wrap">
+        <table class="cmp specs-compact">
+          <thead>
+            <tr><th>Platform</th><th>Download</th><th>Requirement</th></tr>
+          </thead>
+          <tbody>
+            <tr id="windows">
+              <td>Windows</td>
+              <td><a href="https://github.com/elvonpiko/ryme/releases/latest/download/Ryme-Setup-x64.exe">Ryme-Setup-x64.exe</a></td>
+              <td>Windows 10+ (x64)</td>
+            </tr>
+            <tr id="macos">
+              <td>macOS</td>
+              <td><a href="https://github.com/elvonpiko/ryme/releases/latest/download/Ryme-mac-arm64.dmg">Apple silicon</a> · <a href="https://github.com/elvonpiko/ryme/releases/latest/download/Ryme-mac-intel.dmg">Intel</a></td>
+              <td>macOS 12+</td>
+            </tr>
+            <tr id="linux">
+              <td>Linux</td>
+              <td><a href="https://github.com/elvonpiko/ryme/releases/latest/download/ryme-amd64.deb">.deb</a> · <a href="https://github.com/elvonpiko/ryme/releases/latest/download/ryme-x86_64.pkg.tar.zst">.pkg.tar.zst</a></td>
+              <td>x86_64 (Debian / Arch)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <pre><code># Debian / Ubuntu
+sudo apt install ./ryme-amd64.deb
+
+# Arch
+sudo pacman -U ryme-x86_64.pkg.tar.zst</code></pre>
+
+      <h2>Join a call</h2>
+      <ol>
+        <li>Click the <code>https://ryme.chat/#…</code> invite (or paste it into the app).</li>
+        <li>Pick a display name and click <strong>Join</strong>.</li>
+        <li>Select a room—there is no saved invite list or account.</li>
+      </ol>
+      <p><img src="/app.png?v=20261227" width="384" height="290" alt="Ryme after connecting, showing Room 1 and Room 2"></p>
+
+      <h2>Settings &amp; controls</h2>
+      <ul>
+        <li><strong>Echo cancellation:</strong> on by default; toggle off for studio/headset setups.</li>
+        <li><strong>Noise suppression:</strong> local RNNoise with <code>Off</code>, <code>Balanced</code>, and <code>Strong</code>.</li>
+        <li><strong>Ultra-low latency (10 ms):</strong> switches Opus frames between 20 ms and 10 ms.</li>
+        <li><strong>Live telemetry:</strong> <code>QUIC</code> / <code>TLS</code> badge plus RTT, jitter, and loss in Settings.</li>
+        <li><strong>Push to talk:</strong> single key (<code>V</code> default). Global on Windows; focused on macOS/Linux (Wayland often restricts global keys).</li>
+        <li><strong>Close &amp; quit:</strong> minimizes to tray during a call if <strong>Minimize to tray on close</strong> is on; otherwise quits cleanly (or use <strong>Quit Ryme</strong>).</li>
+        <li><strong>Updates:</strong> manual button only—zero telemetry, zero background polling.</li>
+      </ul>
+
       <h2 id="limits">Known limits</h2>
       <ul>
-        <li>Desktop only—phones, tablets, and web browsers are not supported.</li>
-        <li>Voice and ephemeral room chat only (no video, screen share, or persistent history).</li>
-        <li>Windows may show a SmartScreen warning (not Authenticode-signed) and macOS may show a Gatekeeper prompt if a build is not notarized. Checksums and signatures: <a href="https://github.com/elvonpiko/ryme/releases/latest/download/SHA256SUMS">SHA256SUMS</a> and <a href="https://github.com/elvonpiko/ryme/releases/latest/download/SHA256SUMS.sig">SHA256SUMS.sig</a> on the <a href="https://github.com/elvonpiko/ryme/releases/latest">release page</a>.</li>
+        <li>Desktop only—no iOS, Android, or web client.</li>
+        <li>Voice and memory-only room chat—no video, screen share, or saved history.</li>
+        <li>Unsigned Windows/macOS builds may trigger SmartScreen or Gatekeeper prompts; verify <a href="https://github.com/elvonpiko/ryme/releases/latest/download/SHA256SUMS">SHA256SUMS</a> and <a href="https://github.com/elvonpiko/ryme/releases/latest/download/SHA256SUMS.sig">SHA256SUMS.sig</a> on the <a href="https://github.com/elvonpiko/ryme/releases/latest">release page</a>.</li>
       </ul>
-      <p>To build from source, see the <a href="https://github.com/elvonpiko/ryme">repository</a>.</p>
       <a class="slint-badge" href="https://slint.dev">
         <img src="/made-with-slint.svg" width="212" height="97" alt="Made with Slint">
       </a>
@@ -99,9 +135,10 @@
     <div>
       <a href="/compare">Compare</a>
       · <a href="/docs/">Docs</a>
-      · <a href="/docs/raspberry-pi">Raspberry Pi</a>
       · <a href="/docs/architecture">Architecture</a>
       · <a href="https://github.com/elvonpiko/ryme">GitHub</a>
+      · <a href="https://github.com/elvonpiko/ryme/releases">Releases</a>
+      · <a href="https://github.com/elvonpiko/ryme/blob/main/LICENSE">MIT</a>
     </div>
   </footer>
 </div>

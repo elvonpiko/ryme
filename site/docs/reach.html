@@ -5,22 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0c0e">
 <title>Network &amp; firewall — Ryme</title>
-<meta name="description" content="How Ryme races QUIC over UDP and TLS 1.3 over TCP on port 1542. Configure routers, ufw, cloud firewalls, DNS-only records, and playit NAT traversal.">
+<meta name="description" content="How Ryme races QUIC over UDP and TLS 1.3 over TCP on port 1542. Configure ufw, router forwarding, DNS-only records, and playit NAT traversal.">
 <link rel="canonical" href="https://ryme.chat/docs/reach">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Ryme">
 <meta property="og:url" content="https://ryme.chat/docs/reach">
 <meta property="og:title" content="Network &amp; firewall — Ryme">
-<meta property="og:description" content="How Ryme races QUIC over UDP and TLS 1.3 over TCP on port 1542. Configure routers, ufw, cloud firewalls, DNS-only records, and playit NAT traversal.">
+<meta property="og:description" content="How Ryme races QUIC over UDP and TLS 1.3 over TCP on port 1542. Configure ufw, router forwarding, DNS-only records, and playit NAT traversal.">
 <meta property="og:image" content="https://ryme.chat/og.png?v=20261227">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Ryme, lightweight self-hosted voice chat stripped to the wire">
+<meta property="og:image:alt" content="Ryme, minimal self-hosted voice chat in Rust">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Network &amp; firewall — Ryme">
-<meta name="twitter:description" content="How Ryme races QUIC over UDP and TLS 1.3 over TCP on port 1542. Configure routers, ufw, cloud firewalls, DNS-only records, and playit NAT traversal.">
+<meta name="twitter:description" content="How Ryme races QUIC over UDP and TLS 1.3 over TCP on port 1542. Configure ufw, router forwarding, DNS-only records, and playit NAT traversal.">
 <meta name="twitter:image" content="https://ryme.chat/og.png?v=20261227">
-<meta name="twitter:image:alt" content="Ryme, voice chat stripped to the wire">
+<meta name="twitter:image:alt" content="Ryme, minimal self-hosted voice chat in Rust">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -64,24 +64,33 @@
     </aside>
     <article class="prose" id="content">
       <h1>Network</h1>
-      <p class="lede">The invite is one host and one port. QUIC and TLS both use that port.</p>
-      <pre><code>https://ryme.chat/#203.0.113.4/…
-https://ryme.chat/#voice.example/…</code></pre>
-      <p>The host is the public IP, or a domain that points at the machine. The server prints the line from <code>RYME_PUBLIC</code>. When the link names no port, that port is 1542.</p>
-      <h2>Two ways in</h2>
-      <p>The client starts a QUIC handshake immediately and marks voice traffic with DSCP EF QoS so QoS-aware routers can prioritize live speech. Voice on QUIC is a datagram: a lost packet does not delay the next one. After 300 ms it also tries TLS 1.3 on TCP to the same host and port. If TCP connects first, the call can start there while Ryme keeps probing QUIC. Voice moves only after a datagram probe comes back on that path.</p>
-      <p>On TCP, voice waits in a short queue. Only frames the application has not sent yet can be dropped. Bytes already accepted by TLS or TCP stay on the wire until they arrive or the connection closes. A writer that stays stuck closes that connection. The next join races QUIC and TCP again.</p>
-      <p>Each person picks their own path, so a room can mix them. A stall on a TCP upload delays that speaker for everyone. A stall on a TCP download delays every voice for that listener. The other connections keep going.</p>
-      <p>Ping is not this test. Ping is ICMP. A machine can answer ping and still drop the call. Settings shows Server RTT, the time to this server on the path the call is using. Lime at or under 80 ms. The line says stale when updates stop.</p>
-      <p><code>ryme --probe</code> and the invite tries QUIC, then TCP, and prints the address, the result, and the time for each. A TCP connection alone cannot show that UDP failed. Check both protocols on the same public port, on the router, and on the cloud firewall.</p>
-      <h2>Open the port</h2>
-      <p>An HTTP tunnel does not carry the UDP path. Cloudflare’s proxy, and a normal HTTP tunnel, are for pages.</p>
+      <p class="lede">TL;DR: Open UDP and TCP on port <code>1542</code>; Ryme tries QUIC first and falls back to TLS 1.3 TCP after 300 ms.</p>
+
+      <h2>How connection racing works</h2>
+      <ul>
+        <li><strong>0 ms:</strong> Client starts QUIC over UDP (<code>DSCP EF</code> QoS marked best-effort).</li>
+        <li><strong>300 ms:</strong> If QUIC is still pending, TLS 1.3 over TCP races on the same port and cert.</li>
+        <li><strong>Auto-promote:</strong> Even if TCP connects first, Ryme sends <code>RYMEPRB1</code> UDP probes and moves voice to QUIC once a reply arrives.</li>
+        <li><strong>Mixed rooms:</strong> Each peer picks their own path independently; a slow TCP peer never stalls QUIC peers.</li>
+      </ul>
+
+      <h2>Firewall</h2>
       <pre><code>sudo ufw allow 1542/udp
 sudo ufw allow 1542/tcp</code></pre>
-      <p>A cloud panel often has a second firewall. Allow both protocols there too. A domain’s A record stays DNS-only, so UDP is not sent at the proxy.</p>
-      <h2>At home</h2>
-      <p>Forward UDP and TCP from the same public port to this machine’s 1542. If the outside port is different, <code>RYME_PUBLIC</code> uses that port. Docker still publishes <code>1542:1542/udp</code> and <code>1542:1542/tcp</code>.</p>
-      <p>playit is the path when you cannot forward. Add a UDP tunnel and a TCP tunnel to <code>127.0.0.1:1542</code>. The invite can name only one of those public ports. Details are on the <a href="/docs/docker">Docker</a> page. For DDNS and Raspberry Pi router forwarding, see the <a href="/docs/raspberry-pi">Raspberry Pi guide</a>.</p>
+      <ul>
+        <li>Allow both UDP and TCP in your host firewall and cloud security group.</li>
+        <li>Keep domain A/AAAA records <strong>DNS-only</strong> (HTTP proxies like Cloudflare orange-cloud drop UDP).</li>
+      </ul>
+
+      <h2>Test reachability</h2>
+      <pre><code>ryme --probe 'https://ryme.chat/#host:1542/&lt;token&gt;'</code></pre>
+      <p>ICMP ping only proves the host answers ping—<code>--probe</code> tests QUIC and TCP directly and prints latency for each.</p>
+
+      <h2>Home router &amp; CGNAT</h2>
+      <ul>
+        <li><strong>Port forward:</strong> Map external UDP + TCP <code>1542</code> to internal <code>1542</code> (match <code>RYME_PUBLIC</code> if external port differs).</li>
+        <li><strong>CGNAT:</strong> Use the <a href="/docs/docker">playit Docker setup</a> with one UDP and one TCP tunnel to <code>127.0.0.1:1542</code>.</li>
+      </ul>
     </article>
   </div>
   <footer>
@@ -92,9 +101,10 @@ sudo ufw allow 1542/tcp</code></pre>
     <div>
       <a href="/compare">Compare</a>
       · <a href="/docs/">Docs</a>
-      · <a href="/docs/raspberry-pi">Raspberry Pi</a>
       · <a href="/docs/architecture">Architecture</a>
       · <a href="https://github.com/elvonpiko/ryme">GitHub</a>
+      · <a href="https://github.com/elvonpiko/ryme/releases">Releases</a>
+      · <a href="https://github.com/elvonpiko/ryme/blob/main/LICENSE">MIT</a>
     </div>
   </footer>
 </div>

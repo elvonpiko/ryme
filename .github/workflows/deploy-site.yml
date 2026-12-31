@@ -6,6 +6,10 @@ on:
     paths:
       - "site/**"
       - "scripts/check_site.py"
+      - "scripts/render_demo.sh"
+      - "ui/app.slint"
+      - "src/card_shape.rs"
+      - "tools/render-demo/**"
   workflow_dispatch:
 
 concurrency:
@@ -23,6 +27,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/render-demo
+      - name: install build deps
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libfontconfig1-dev
+      - name: render demo assets
+        run: ./scripts/render_demo.sh
       - name: check site
         run: python3 scripts/check_site.py --require-node
       - name: deploy to Cloudflare Pages

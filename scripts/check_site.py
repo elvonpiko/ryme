@@ -62,6 +62,11 @@ class PageParser(HTMLParser):
             self.links.append(("href", attr_map["href"]))
         if "src" in attr_map and attr_map["src"]:
             self.links.append(("src", attr_map["src"]))
+        if "srcset" in attr_map and attr_map["srcset"]:
+            for candidate in attr_map["srcset"].split(","):
+                url = candidate.strip().split()[0] if candidate.strip() else ""
+                if url:
+                    self.links.append(("srcset", url))
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
@@ -496,8 +501,24 @@ def main(argv: list[str] | None = None) -> int:
         if redirect_errors == 0:
             print("[PASS] _redirects (no extensionless -> *.html 200 rewrite loops)")
 
-    # Validate invite-hash JS on index.html
+    # Validate demo media assets exist and are referenced from index.html
     index_html = site_dir / "index.html"
+    for asset in ("app-demo.webp", "app.png"):
+        asset_path = site_dir / asset
+        if not asset_path.is_file() or asset_path.stat().st_size == 0:
+            errors.append(f"site/{asset}: missing or empty media asset")
+            print(f"[FAIL] site/{asset} missing or empty")
+    if index_html.is_file():
+        idx_text = index_html.read_text(encoding="utf-8")
+        missing_refs = [a for a in ("/app-demo.webp", "/app.png") if a not in idx_text]
+        if missing_refs:
+            msg = f"site/index.html: missing reference(s) to {', '.join(missing_refs)}"
+            errors.append(msg)
+            print(f"[FAIL] {msg}")
+        elif not any(e.startswith("site/app") for e in errors):
+            print("[PASS] demo media (app-demo.webp and app.png present and referenced)")
+
+    # Validate invite-hash JS on index.html
     if index_html.is_file():
         validate_invite_hash_js(index_html, errors, require_node=args.require_node)
     else:

@@ -23,6 +23,10 @@
   ! Cache-Control
   Cache-Control: public, max-age=60, must-revalidate
 
+/app-demo.webp
+  ! Cache-Control
+  Cache-Control: public, max-age=60, must-revalidate
+
 /favicon.png
   ! Cache-Control
   Cache-Control: public, max-age=604800, must-revalidate

@@ -1651,17 +1651,24 @@ fn run_four_speaker_room(
 
     let pitches = [110.0, 145.0, 195.0, 250.0];
     let total_frames = (duration_secs * 100.0) as usize;
-    let begin = Instant::now() + Duration::from_millis(80);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let start = std::sync::Arc::new(std::sync::OnceLock::new());
     let mut handles = Vec::with_capacity(4);
 
     for (idx, live) in clients.into_iter().enumerate() {
         let speech_pcm = speech(duration_secs, pitches[idx]);
         let tcp_flag = use_tcp;
         let label_owned = label.to_string();
+        let barrier = std::sync::Arc::clone(&barrier);
+        let start = std::sync::Arc::clone(&start);
         handles.push(std::thread::spawn(move || {
             let mut mic = Mic::new().unwrap();
             let mut speakers = Speakers::new();
             speakers.set_tcp(tcp_flag);
+            // Synchronize startup after heavy AEC3/RNNoise init so P3 does not
+            // start behind P0..P2 under parallel debug test load.
+            barrier.wait();
+            let begin = *start.get_or_init(|| Instant::now() + Duration::from_millis(80));
             let mut tx_packets = 0usize;
             let mut rx_packets = 0usize;
             let mut seen_peers = std::collections::HashSet::new();

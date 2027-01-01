@@ -190,7 +190,10 @@ component Hairline inherits Rectangle {
 component Field inherits Rectangle {
     in property <string> placeholder;
     in-out property <string> value;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: edit.has-focus;
     callback submitted();
+    forward-focus: edit;
     height: 36px;
     vertical-stretch: 0;
     border-radius: 10px;
@@ -230,6 +233,7 @@ component Field inherits Rectangle {
             height: parent.height;
             vertical-alignment: center;
             text <=> root.value;
+            enabled: root.enabled;
             single-line: true;
             color: Theme.ink;
             font-family: Theme.sans;
@@ -456,7 +460,8 @@ export component MainWindow inherits Window {
     callback request-close();
     callback minimize();
     callback submit-join();
-    callback send-chat(string);
+    // False when the line was refused. It stays in the field to be fixed.
+    callback send-chat(string) -> bool;
     callback copy-link(string);
     callback set-mute(bool);
     callback set-deafen(bool);
@@ -472,6 +477,8 @@ export component MainWindow inherits Window {
     callback set-speakerphone(bool);
     callback quit-app();
     callback v-key(bool);
+    // The chat field has the keyboard, so the talk key is only a letter.
+    callback set-typing(bool);
     callback tune(float);
     callback hush(bool);
     callback confirm-yes();
@@ -556,10 +563,16 @@ export component MainWindow inherits Window {
     changed panel => {
         if (root.panel == 2) {
             root.chat-dot = false;
+        } else {
+            root.typing = false;
+            if (root.inside) {
+                keys.focus();
+            }
         }
-        if (root.inside && root.panel != 2) {
-            keys.focus();
-        }
+    }
+    in-out property <bool> typing: false;
+    changed typing => {
+        root.set-typing(root.typing);
     }
     in-out property <[Channel]> channels: [];
     in-out property <[Line]> lines: [];
@@ -573,7 +586,26 @@ export component MainWindow inherits Window {
         triggered => { root.update-note = ""; }
     }
 
+    // One step back: the question, the key prompt, the page.
+    function step-back() -> bool {
+        if (root.confirming) {
+            root.confirm-no();
+            return true;
+        }
+        if (root.capture-key) {
+            root.capture-key = false;
+            return true;
+        }
+        if (root.panel != 0) {
+            root.panel = 0;
+            return true;
+        }
+        return false;
+    }
+
     keys := FocusScope {
+        // Tab stays in the field that has the keyboard.
+        focus-on-tab-navigation: false;
         x: 0px;
         y: 0px;
         width: 0px;
@@ -583,19 +615,8 @@ export component MainWindow inherits Window {
                 root.quit-app();
                 return accept;
             }
-            if (event.text == Key.Escape) {
-                if (root.confirming) {
-                    root.confirm-no();
-                    return accept;
-                }
-                if (root.capture-key) {
-                    root.capture-key = false;
-                    return accept;
-                }
-                if (root.panel != 0) {
-                    root.panel = 0;
-                    return accept;
-                }
+            if (event.text == Key.Escape && root.step-back()) {
+                return accept;
             }
             if (root.capture-key) {
                 root.choose-key(event.text);
@@ -650,6 +671,18 @@ export component MainWindow inherits Window {
         capture-key-pressed(event) => {
             if ((event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt && event.text.to-lowercase() == "q") {
                 root.quit-app();
+                return accept;
+            }
+            // The chat field is the only one in a room. Tab would come back to it
+            // with the whole line selected, and the next letter would erase it.
+            if (root.inside && (event.text == Key.Tab || event.text == Key.Backtab)) {
+                return accept;
+            }
+            reject
+        }
+        // A text field has the focus instead of `keys`. It passes Escape up here.
+        key-pressed(event) => {
+            if (event.text == Key.Escape && root.step-back()) {
                 return accept;
             }
             reject
@@ -1074,7 +1107,11 @@ export component MainWindow inherits Window {
                                     stroke-line-cap: round;
                                     stroke-line-join: round;
                                 }
-                                back-ta := TouchArea { clicked => { root.panel = 0; } }
+                                back-ta := TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: "Back";
+                                    clicked => { root.panel = 0; }
+                                }
                             }
                         }
                         VerticalLayout {
@@ -1274,9 +1311,14 @@ export component MainWindow inherits Window {
                     Field {
                         placeholder: "Say something";
                         value <=> root.draft;
+                        // The page opens ready to type.
+                        init => {
+                            self.focus();
+                            root.typing = true;
+                        }
+                        changed has-focus => { root.typing = self.has-focus; }
                         submitted => {
-                            if (root.draft != "") {
-                                root.send-chat(root.draft);
+                            if (root.draft != "" && root.send-chat(root.draft)) {
                                 root.draft = "";
                             }
                         }
@@ -1744,6 +1786,7 @@ export component MainWindow inherits Window {
                 Field {
                     placeholder: "What friends call you";
                     value <=> root.display-name;
+                    enabled: !root.inside;
                 }
                 Rectangle { height: 8px; }
                 Text {
@@ -1756,6 +1799,7 @@ export component MainWindow inherits Window {
                 Field {
                     placeholder: "https://ryme.chat/#…";
                     value <=> root.invite;
+                    enabled: !root.inside;
                 }
             }
 

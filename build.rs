@@ -1,5 +1,9 @@
 fn main() {
-    slint_build::compile("ui/app.slint").unwrap();
+    // The UI tests find a button by its label, and that needs the element names.
+    // A release build leaves them out.
+    let named = std::env::var("PROFILE").is_ok_and(|profile| profile == "debug");
+    let config = slint_build::CompilerConfiguration::new().with_debug_info(named);
+    slint_build::compile_with_config("ui/app.slint", config).unwrap();
 
     #[cfg(windows)]
     {

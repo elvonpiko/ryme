@@ -170,6 +170,8 @@ struct Slot {
     pending_channel: Option<String>,
     resume_channel: String,
     ptt: bool,
+    /// The chat field has the keyboard.
+    typing: bool,
     denoise: bool,
     denoise_mode: u8,
     aec: bool,
@@ -191,6 +193,19 @@ struct Slot {
     levels: HashMap<u64, Level>,
     quit_handler: Option<Arc<dyn Fn() + Send + Sync>>,
     logout_wait: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Slot {
+    /// The microphone stays shut while muted. It also stays shut while a line is
+    /// typed with push-to-talk on: the audio thread reads the keyboard itself
+    /// where the system allows it, and there the talk key is only a letter.
+    fn shut(&self) -> bool {
+        shut(self.muted, self.ptt, self.typing)
+    }
+}
+
+fn shut(muted: bool, ptt: bool, typing: bool) -> bool {
+    muted || (ptt && typing)
 }
 
 enum Ask {
@@ -339,7 +354,7 @@ impl Shutdown {
         guard.muted = !guard.muted;
         guard.pref_tick = guard.pref_tick.wrapping_add(1);
         if let Some(ear) = guard.ear.as_ref() {
-            ear.set_muted(guard.muted);
+            ear.set_muted(guard.shut());
         }
         if guard.muted {
             crate::ear::release_talk();
@@ -424,6 +439,7 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
         pending_channel: None,
         resume_channel: String::new(),
         ptt: ui.get_ptt(),
+        typing: false,
         denoise: audio.denoise_mode != 0,
         denoise_mode: audio.denoise_mode,
         aec: audio.aec,
@@ -542,10 +558,11 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
                     if let Some(ui) = ui_weak.upgrade() {
                         note(&ui, &rt, &notices, reason);
                     }
-                    return;
+                    return false;
                 }
             };
             send(&slot, |link| link.chat(text));
+            true
         }
     });
 
@@ -607,7 +624,7 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
                 let mut guard = slot.lock().unwrap();
                 guard.muted = muted;
                 if let Some(ear) = guard.ear.as_ref() {
-                    ear.set_muted(muted);
+                    ear.set_muted(guard.shut());
                 }
             }
             keep_switches(&slot);
@@ -637,9 +654,21 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
             guard.ptt = on;
             if let Some(ear) = guard.ear.as_ref() {
                 ear.set_ptt(on);
+                ear.set_muted(guard.shut());
             }
             drop(guard);
             keep_switches(&slot);
+        }
+    });
+
+    ui.on_set_typing({
+        let slot = slot.clone();
+        move |on| {
+            let mut guard = slot.lock().unwrap();
+            guard.typing = on;
+            if let Some(ear) = guard.ear.as_ref() {
+                ear.set_muted(guard.shut());
+            }
         }
     });
 
@@ -1514,7 +1543,7 @@ fn begin(
                     ear.set_aec(guard.aec);
                     ear.set_tcp(guard.tcp);
                     ear.set_speakerphone(guard.speakerphone);
-                    ear.set_muted(guard.muted);
+                    ear.set_muted(guard.shut());
                     ear.set_deaf(guard.deaf);
                     if !pending {
                         ear.set_live(true);
@@ -1690,7 +1719,7 @@ fn begin(
                                     } else {
                                         guard.aim = Aim::Outside;
                                     }
-                                    (guard.muted, guard.deaf, guard.ptt)
+                                    (guard.shut(), guard.deaf, guard.ptt)
                                 };
                                 if let Some(ear) = slot.lock().unwrap().ear.as_ref() {
                                     ear.set_muted(restore.0);
@@ -2437,7 +2466,7 @@ mod tests {
 
     use super::{
         arrival, channels, chat_body, explain, first_link, next_try, pace, ping_label, place,
-        place_label, Arrival, Room, AGAIN_WAIT, ATTEMPTS, PING_STALE, QUIET_WAIT,
+        place_label, shut, Arrival, Room, AGAIN_WAIT, ATTEMPTS, PING_STALE, QUIET_WAIT,
     };
     use ryme_proto::Invite;
     use ryme_server::{Event, LinkError};
@@ -2597,6 +2626,15 @@ mod tests {
         assert_eq!(room.lines.len(), 2);
         assert_eq!(room.lines[0].0, "Mara");
         assert_eq!(room.lines[1].0, "You");
+    }
+
+    #[test]
+    fn typing_a_line_shuts_a_push_to_talk_microphone() {
+        assert!(shut(false, true, true));
+        assert!(!shut(false, true, false));
+        // An open microphone stays open while a line is typed.
+        assert!(!shut(false, false, true));
+        assert!(shut(true, false, false));
     }
 
     #[test]

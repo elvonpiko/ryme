@@ -10,6 +10,8 @@ mod local;
 mod mic;
 mod playout;
 mod shutdown;
+#[cfg(test)]
+mod ui_test;
 mod update;
 #[cfg(test)]
 mod voice_test;

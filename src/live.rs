@@ -1042,23 +1042,30 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
 
     // The ids behind the names on the card, in the same order.
     let listed = Arc::new(Mutex::new(Vec::<String>::new()));
+    // A second click can ask again before the first answer is back. Only the
+    // latest ask may open a list, or the names and the pick belong to the other kind.
+    let asking = Arc::new(AtomicU64::new(0));
     ui.on_list_devices({
         let ui_weak = ui.as_weak();
         let slot = slot.clone();
         let rt = rt.clone();
         let listed = listed.clone();
+        let asking = asking.clone();
         move |which| {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
             if ui.get_device_list() == which {
+                asking.fetch_add(1, Ordering::Relaxed);
                 ui.set_device_list(0);
                 return;
             }
             // Asking the system for its devices can take a moment.
+            let ticket = asking.fetch_add(1, Ordering::Relaxed) + 1;
             let weak = ui_weak.clone();
             let slot = slot.clone();
             let listed = listed.clone();
+            let asking = asking.clone();
             rt.spawn_blocking(move || {
                 let input = which == 1;
                 let ids = if input {
@@ -1072,7 +1079,7 @@ pub fn attach(ui: &MainWindow, rt: &tokio::runtime::Handle) -> Shutdown {
                     .collect();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     // The page can be gone by the time the names are here.
-                    if ui.get_panel() != 3 {
+                    if ui.get_panel() != 3 || asking.load(Ordering::Relaxed) != ticket {
                         return;
                     }
                     let current = {

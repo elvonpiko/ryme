@@ -7,7 +7,7 @@ use ryme_proto::{ClientMsg, Member, ServerMsg};
 
 /// How long a verified member can re-enter a locked server after the connection
 /// drops. A kick, a ban, or an explicit logout removes the grant. The client
-/// tries for up to about three minutes, and the grant has to last longer.
+/// tries for about two minutes, and the grant has to last longer.
 const RECONNECT_GRANT: Duration = Duration::from_secs(240);
 const MAX_GRANTS: usize = 256;
 
@@ -23,6 +23,9 @@ pub struct Step {
 
 pub const MAX_PEOPLE: usize = 32;
 pub const MAX_ROOMS: usize = 16;
+
+/// Card, current ticket, ticket from before the welcome, and time left.
+pub type HeldSeat = (u64, [u8; 32], Option<[u8; 32]>, Duration);
 
 struct User {
     name: String,
@@ -102,27 +105,41 @@ impl Hub {
         }
     }
 
-    /// Cards and tickets that may re-enter a locked server. Live members are
-    /// included so a restart, which drops every connection, still knows them.
-    pub fn held_seats(&mut self) -> Vec<(u64, [u8; 32], Option<[u8; 32]>)> {
+    /// Cards and tickets that may re-enter a locked server, and how long each
+    /// one still has. Live members are included so a restart, which drops every
+    /// connection, still knows them.
+    pub fn held_seats(&mut self) -> Vec<HeldSeat> {
         let now = Instant::now();
         self.grants.retain(|grant| grant.until > now);
         let mut seats = Vec::with_capacity(self.users.len() + self.grants.len());
         for user in self.users.values() {
-            seats.push((user.card, user.resume, user.prior));
+            seats.push((user.card, user.resume, user.prior, RECONNECT_GRANT));
         }
         for grant in &self.grants {
-            seats.push((grant.card, grant.resume, grant.prior));
+            seats.push((
+                grant.card,
+                grant.resume,
+                grant.prior,
+                grant.until.saturating_duration_since(now),
+            ));
         }
         seats
     }
 
     /// After a restart the room is empty. These tickets are the people who
-    /// were in it, or who still had a reconnect grant.
-    pub fn restore_seat(&mut self, card: u64, resume: [u8; 32], prior: Option<[u8; 32]>) {
-        if card == 0 || resume == [0; 32] || self.banned.contains(&card) {
+    /// were in it, or who still had a reconnect grant. `left` is what remains
+    /// of that grant. An expired ticket is ignored.
+    pub fn restore_seat(
+        &mut self,
+        card: u64,
+        resume: [u8; 32],
+        prior: Option<[u8; 32]>,
+        left: Duration,
+    ) {
+        if card == 0 || resume == [0; 32] || self.banned.contains(&card) || left.is_zero() {
             return;
         }
+        let left = left.min(RECONNECT_GRANT);
         let now = Instant::now();
         self.grants.retain(|grant| grant.until > now);
         if self
@@ -136,7 +153,7 @@ impl Hub {
             card,
             resume,
             prior,
-            until: now + RECONNECT_GRANT,
+            until: now + left,
         });
         if self.grants.len() > MAX_GRANTS {
             let extra = self.grants.len() - MAX_GRANTS;
@@ -421,12 +438,26 @@ impl Hub {
             Ok(fresh) => fresh,
             Err(_) => return reject(user, "unavailable"),
         };
-        let mut replace = None;
-        let mut to_others = Vec::new();
-        if let Some(old) = live {
-            to_others.extend(self.remove_user(old, false));
-            replace = Some(old);
-        } else if granted {
+        // The same person on a new connection keeps the seat. The others do
+        // not see a leave and a join, and mute stays as it was.
+        if let Some(id) = live {
+            if let Some(existing) = self.users.get_mut(&id) {
+                existing.name = name;
+                existing.resume = fresh;
+                existing.prior = Some(resume);
+            }
+            return Step {
+                user_id: Some(id),
+                replace: Some(id),
+                to_self: vec![ServerMsg::Welcome {
+                    user_id: id,
+                    resume: fresh,
+                    rooms: self.channels.clone(),
+                }],
+                to_others: Vec::new(),
+            };
+        }
+        if granted {
             self.grants
                 .retain(|held| !(held.card == card && fits(&held.resume, &held.prior, &resume)));
         }
@@ -449,13 +480,13 @@ impl Hub {
         );
         Step {
             user_id: Some(id),
-            replace,
+            replace: None,
             to_self: vec![ServerMsg::Welcome {
                 user_id: id,
                 resume: fresh,
                 rooms: self.channels.clone(),
             }],
-            to_others,
+            to_others: Vec::new(),
         }
     }
 
@@ -1104,7 +1135,8 @@ mod tests {
             },
         );
         assert_eq!(again.replace, Some(id));
-        assert_ne!(again.user_id, Some(id));
+        assert_eq!(again.user_id, Some(id));
+        assert!(again.to_others.is_empty(), "{:?}", again.to_others);
         let stolen = hub.handle(
             None,
             ClientMsg::Hello {
@@ -1264,16 +1296,20 @@ mod tests {
         let ServerMsg::Welcome { user_id, .. } = welcome.to_self[0] else {
             panic!("welcome");
         };
+        assert!(welcome.to_others.is_empty(), "{:?}", welcome.to_others);
         let rejoined = hub.handle(
             Some(user_id),
             ClientMsg::Join {
                 channel: "Lobby".into(),
             },
         );
-        assert!(rejoined.to_self.iter().any(|msg| matches!(
-            msg,
-            ServerMsg::Past { mine: true, text, .. } if text == "brb"
-        )));
+        // The seat never left the room, so the others are not told again and
+        // the history is not sent a second time.
+        assert!(rejoined.to_others.is_empty(), "{:?}", rejoined.to_others);
+        assert!(rejoined
+            .to_self
+            .iter()
+            .any(|msg| matches!(msg, ServerMsg::Joined { channel, .. } if channel == "Lobby")));
 
         hub.disconnect(back);
         hub.disconnect(user_id);
@@ -1545,8 +1581,8 @@ mod tests {
         let seats = hub.held_seats();
         let mut restarted = Hub::new([7; 32]);
         restarted.set_locked(true);
-        for (card, resume, prior) in seats {
-            restarted.restore_seat(card, resume, prior);
+        for (card, resume, prior, left) in seats {
+            restarted.restore_seat(card, resume, prior, left);
         }
         assert!(restarted.users.is_empty());
         let back = sign_in(&mut restarted, "Mara", 4, held);
@@ -1554,6 +1590,17 @@ mod tests {
         let stranger = sign_in(&mut restarted, "Ned", 5, [0; 32]);
         assert_eq!(
             stranger.to_self,
+            vec![ServerMsg::Reject {
+                reason: "room is locked".into()
+            }]
+        );
+
+        let mut expired = Hub::new([7; 32]);
+        expired.set_locked(true);
+        expired.restore_seat(4, held, None, Duration::ZERO);
+        let late = sign_in(&mut expired, "Mara", 4, held);
+        assert_eq!(
+            late.to_self,
             vec![ServerMsg::Reject {
                 reason: "room is locked".into()
             }]

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ryme_proto::{
@@ -127,21 +127,26 @@ impl World {
                 }
             }
             if let Ok(text) = std::fs::read_to_string(dir.join("seats")) {
+                let now = unix_now();
                 for line in text.lines() {
-                    if let Some((card, resume, prior)) = parse_seat(line) {
-                        hub.restore_seat(card, resume, prior);
+                    if let Some((card, resume, prior, until)) = parse_seat(line) {
+                        if until > now {
+                            hub.restore_seat(card, resume, prior, Duration::from_secs(until - now));
+                        }
                     }
                 }
             }
         }
-        Self {
+        let mut world = Self {
             hub,
             pipes: HashMap::new(),
             routes: Arc::new(VoiceRoutes::new()),
             data,
             published: None,
             started: Instant::now(),
-        }
+        };
+        world.store_seats();
+        world
     }
 
     pub(crate) fn voice_routes(&self) -> Arc<VoiceRoutes> {
@@ -228,6 +233,14 @@ impl World {
         self.sync_voice_routes();
     }
 
+    /// The old connection ends after its seat has moved. That hang-up must not
+    /// drop the connection that took the seat.
+    fn holds(&self, id: u32, pipes: &Pipes) -> bool {
+        self.pipes
+            .get(&id)
+            .is_some_and(|held| held.close.same_channel(&pipes.close))
+    }
+
     fn disconnect(&mut self, id: u32) {
         let notices = self.hub.disconnect(id);
         self.pipes.remove(&id);
@@ -295,9 +308,11 @@ impl World {
             return;
         };
         let mut lines = String::new();
-        for (card, resume, prior) in self.hub.held_seats() {
+        let now = unix_now();
+        for (card, resume, prior, left) in self.hub.held_seats() {
+            let until = now.saturating_add(left.as_secs().max(1));
             lines.push_str(&format!(
-                "{card} {} {}\n",
+                "{card} {} {} {until}\n",
                 hex32(&resume),
                 prior.as_ref().map(hex32).unwrap_or_else(|| "-".into())
             ));
@@ -357,7 +372,17 @@ fn parse32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn parse_seat(line: &str) -> Option<(u64, [u8; 32], Option<[u8; 32]>)> {
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
+}
+
+/// Card, current ticket, earlier ticket, and the unix second the grant ends.
+type SavedSeat = (u64, [u8; 32], Option<[u8; 32]>, u64);
+
+fn parse_seat(line: &str) -> Option<SavedSeat> {
     let mut parts = line.split_whitespace();
     let card = parts.next()?.parse().ok()?;
     let resume = parse32(parts.next()?)?;
@@ -365,10 +390,11 @@ fn parse_seat(line: &str) -> Option<(u64, [u8; 32], Option<[u8; 32]>)> {
         "-" => None,
         text => Some(parse32(text)?),
     };
+    let until = parts.next()?.parse().ok()?;
     if parts.next().is_some() || card == 0 || resume == [0; 32] {
         return None;
     }
-    Some((card, resume, prior))
+    Some((card, resume, prior, until))
 }
 
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -577,7 +603,10 @@ pub async fn run(conn: quinn::Connection, world: Arc<Mutex<World>>) {
     }
 
     if let Some(id) = user_id {
-        world.lock().expect("hub").disconnect(id);
+        let mut world = world.lock().expect("hub");
+        if world.holds(id, &pipes) {
+            world.disconnect(id);
+        }
     }
     drop(pipes);
     if flush_control {
@@ -642,9 +671,10 @@ fn drain_frames(
                     } else {
                         let _ = pipes.control.try_send(ServerMsg::Pong { token });
                     }
-                    // A ping is sent only after the welcome has been read.
-                    if let Some(id) = *user_id {
-                        world.lock().expect("hub").confirm(id);
+                    // A ping keeps the saved seat fresh. It does not prove the
+                    // welcome arrived, so the earlier ticket stays good.
+                    if user_id.is_some() {
+                        world.lock().expect("hub").store_seats();
                     }
                     continue;
                 }
@@ -829,7 +859,10 @@ where
     }
 
     if let Some(id) = user_id {
-        world.lock().expect("hub").disconnect(id);
+        let mut world = world.lock().expect("hub");
+        if world.holds(id, &pipes) {
+            world.disconnect(id);
+        }
     }
     drop(pipes);
     if flush_control {
@@ -1440,8 +1473,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mara_seat.close_rx.try_recv(), Ok(()));
-        assert!(routes.targets(mara).is_none());
-        assert!(routes.targets(jonas).is_none());
+        assert_eq!(mara2, mara);
+        assert_eq!(routes.targets(jonas).unwrap()[0].id, mara);
         world.lock().expect("hub").handle(
             Some(mara2),
             ClientMsg::Join {

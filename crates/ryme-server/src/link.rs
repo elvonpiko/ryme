@@ -2518,7 +2518,7 @@ mod tests {
         })
         .await
         .expect("quic did not take the call");
-        assert_ne!(moved.0, live.me);
+        assert_eq!(moved.0, live.me);
         assert_ne!(moved.1, [0; 32]);
 
         let url = invite(port, fingerprint, pass);
@@ -3290,7 +3290,7 @@ mod tests {
 
         let first = connect(&url, "Mara", 4, [0; 32]).await.unwrap();
         let second = connect(&url, "Mara", 4, first.resume).await.unwrap();
-        assert_ne!(second.me, first.me);
+        assert_eq!(second.me, first.me);
         assert_ne!(second.resume, first.resume);
     }
 

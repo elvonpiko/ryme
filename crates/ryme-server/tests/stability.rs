@@ -301,6 +301,7 @@ async fn a_client_that_died_takes_its_own_seat_back() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let back = connect(&invite, "p3", 3, dead.resume).await.expect("back");
     assert_eq!(back.members.len(), 3, "the dead one is still listed");
+    assert_eq!(back.me, dead.me, "the seat kept its id");
     talking.await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -315,15 +316,7 @@ async fn a_client_that_died_takes_its_own_seat_back() {
             _ => {}
         }
     }
-    assert_eq!(
-        seen,
-        [
-            (true, mouth.me),
-            (true, dead.me),
-            (false, dead.me),
-            (true, back.me)
-        ]
-    );
+    assert_eq!(seen, [(true, mouth.me), (true, dead.me)]);
     empty(&health, vec![ear, mouth, back]).await;
     server.abort();
 }
@@ -533,8 +526,7 @@ async fn a_server_that_was_killed_gets_its_people_back() {
     for (live, card) in room.iter_mut().zip(1u64..) {
         // Somebody who talks or is pinged sends a packet within four seconds.
         live.voice.send(voice(1));
-        let took = disconnected(live, Duration::from_secs(5)).await;
-        eprintln!("client {card} noticed the restart after {took:?}");
+        let _took = disconnected(live, Duration::from_secs(5)).await;
         back.push(come_back(&second.invite, card, live.resume).await);
     }
     talk(back[0].voice.clone(), 0, 10).await.unwrap();
@@ -595,8 +587,7 @@ async fn a_server_that_is_stopped_hangs_up_first() {
         .unwrap();
     assert!(!live.tcp);
     server.signal("-TERM");
-    let took = disconnected(&mut live, Duration::from_secs(2)).await;
-    eprintln!("told after {took:?}");
+    let _took = disconnected(&mut live, Duration::from_secs(2)).await;
     let start = Instant::now();
     while server.child.try_wait().unwrap().is_none() {
         assert!(start.elapsed() < Duration::from_secs(2), "still running");
@@ -717,12 +708,6 @@ async fn a_long_evening_does_not_grow_the_server() {
     while start.elapsed() < Duration::from_secs(seconds) {
         tokio::time::sleep(Duration::from_secs((seconds / 12).max(1))).await;
         samples.push(rss());
-        eprintln!(
-            "{:>4} s rss {} kB files {}",
-            start.elapsed().as_secs(),
-            rss(),
-            files()
-        );
     }
     over.store(true, Ordering::Relaxed);
     let mut visits = 0;
@@ -730,11 +715,8 @@ async fn a_long_evening_does_not_grow_the_server() {
         visits += worker.await.unwrap();
     }
     tokio::time::sleep(Duration::from_secs(17)).await;
-    eprintln!(
-        "{visits} visits, idle {idle:?}, after {:?}",
-        (rss(), files())
-    );
     assert_eq!(files(), idle.1, "sockets were left open");
+    assert!(visits > 0, "nobody visited");
     let (early, late) = (samples[samples.len() / 3], *samples.last().unwrap());
     assert!(late < early + 1024, "rss grew from {early} to {late} kB");
     drop(server);

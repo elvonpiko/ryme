@@ -149,8 +149,32 @@ async fn run_server(
     );
     println!("{}", server.invite_on(&host, port));
     server.remember_public(&host, port);
-    server.serve().await;
+    tokio::select! {
+        _ = server.serve() => {}
+        _ = told_to_stop() => {
+            tracing::info!("stopping");
+            server.close().await;
+        }
+    }
     Ok(())
+}
+
+/// Ctrl-C, or SIGTERM from systemd or docker. In a container this is process 1,
+/// and the kernel ignores a SIGTERM there unless somebody listens for it.
+async fn told_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => return,
+                Ok(()) = tokio::signal::ctrl_c() => return,
+            }
+        }
+    }
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 async fn serve_health(
@@ -162,6 +186,7 @@ async fn serve_health(
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_HEALTH_CONNECTIONS));
     loop {
         let Ok((mut sock, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
         let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {

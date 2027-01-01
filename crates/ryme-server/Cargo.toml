@@ -11,13 +11,14 @@ homepage = "https://ryme.chat"
 anyhow = "1.0.104"
 bytes = "1.12.1"
 quinn = "0.11.12"
+quinn-proto = { version = "0.11", default-features = false }
 ring = "0.17.14"
 rcgen = "0.14.10"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 ryme-proto = { path = "../ryme-proto" }
 sha2 = "0.10"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "io-util", "net", "time"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "io-util", "net", "time", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"

@@ -5,7 +5,7 @@
 //! into packets and `playout` turns packets into samples. A device that runs at
 //! another rate than 48 kHz is resampled on that thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -21,9 +21,8 @@ pub use crate::playout::Mix;
 use crate::playout::{PlayoutStats, Speakers};
 
 const RING: usize = 16_384;
-const RENDER_RING: usize = 32;
-const RENDER_MAX_LAG_FRAMES: usize = 4;
-const RENDER_KEEP_FRAMES: usize = 2;
+/// Played frames kept for the echo canceller while the microphone is late.
+const REFERENCE: usize = 64;
 
 type Wake = Arc<(Mutex<bool>, Condvar)>;
 
@@ -639,7 +638,7 @@ fn run(
             None
         });
     }
-    let (mut ref_tx, mut ref_rx) = RingBuffer::<[f32; FRAME]>::new(RENDER_RING);
+    let mut reference = Reference::default();
     let mut speakers = Speakers::new();
     speakers.set_tcp(tcp.load(Ordering::Relaxed));
     let mut shown: HashMap<u32, bool> = HashMap::new();
@@ -654,12 +653,13 @@ fn run(
     let mut tone_phase = 0.0f32;
     let mut duck = Duck::default();
     let mut margin = Margin::new(&SHORT);
-    let mut seen_short = SHORT.load(Ordering::Relaxed);
     let mut was_deaf = false;
     let mut captured = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        let mut need_aec_reset = false;
+        // Only another device is another room. Forgetting the echo for less than
+        // that lets it through until it has been learned again.
+        let mut new_device = false;
         if follow_open(&cap_opens, &mut seen_cap_open, &cap_rates, &mut seen_cap)
             || follow_rate(&cap_rates, &mut seen_cap)
         {
@@ -668,7 +668,7 @@ fn run(
             if let Some(rx) = cap_rx.as_mut() {
                 discard_consumer(rx);
             }
-            need_aec_reset = true;
+            new_device = true;
         }
         if follow_open(
             &play_opens,
@@ -679,13 +679,8 @@ fn run(
         {
             play_pace = Rate::new(RATE, seen_play);
             pending_play.clear();
-            while ref_rx.pop().is_ok() {}
-            need_aec_reset = true;
-        }
-        let short_now = SHORT.load(Ordering::Relaxed);
-        if short_now != seen_short {
-            seen_short = short_now;
-            need_aec_reset = true;
+            reference.clear();
+            new_device = true;
         }
         let deaf_now = deaf.load(Ordering::Relaxed);
         if deaf_now && !was_deaf {
@@ -704,7 +699,8 @@ fn run(
         // Mix playback first so freshly rendered frames are available to AEC3
         // before processing capture, never injecting synthetic silence.
         if let Some(tx) = play_tx.as_mut() {
-            let target = margin.staged(seen_play, play_need.load(Ordering::Relaxed));
+            let target =
+                margin.staged(Instant::now(), seen_play, play_need.load(Ordering::Relaxed));
             let mut ready = RING - tx.slots() + pending_play.len();
             while ready < target {
                 let mut mix = [0f32; FRAME];
@@ -716,12 +712,7 @@ fn run(
                     tone_left.fetch_sub(1, Ordering::Relaxed);
                     add_tone(&mut mix, &mut tone_phase);
                 }
-                if ref_tx.is_full() {
-                    let _ = ref_rx.pop();
-                    RENDER_DRIFT_DROPS.fetch_add(1, Ordering::Relaxed);
-                    need_aec_reset = true;
-                }
-                let _ = ref_tx.push(mix);
+                reference.played(&mix);
                 duck.played(rms(&mix));
                 let before = pending_play.len();
                 play_pace.convert(&mix, &mut pending_play);
@@ -748,33 +739,26 @@ fn run(
                 } else {
                     None
                 });
-                need_aec_reset = false;
+                new_device = false;
             }
             let skipped = pull_capture(&mut cap_rx, &mut cap_pace, &mut cap_48, seen_cap);
-            sender.skip(at_48k(skipped, seen_cap));
             // Samples the ring could not take are still time that passed.
-            let cap_dropped = take_capture_dropped();
-            sender.skip(at_48k(cap_dropped as usize, seen_cap));
-            if skipped > 0 || cap_dropped > 0 {
-                need_aec_reset = true;
-            }
+            let lost = at_48k(skipped + take_capture_dropped() as usize, seen_cap);
+            sender.skip(lost);
+            reference.missed(lost);
             // The microphone was away, so no samples arrived and the clock
             // stood still. Listeners would hear everything after it as late.
             let away = captured.elapsed();
             if away > Duration::from_millis(100) {
                 let behind = (away.as_secs_f64() * f64::from(RATE)) as u32;
-                sender.skip(behind.saturating_sub(cap_48.len() as u32));
+                let lost = behind.saturating_sub(cap_48.len() as u32);
+                sender.skip(lost);
+                reference.missed(lost);
                 captured = Instant::now();
-                need_aec_reset = true;
             } else if !cap_48.is_empty() || skipped > 0 {
                 captured = Instant::now();
             }
-            let drifted = trim_render_ring(&mut ref_rx, RENDER_MAX_LAG_FRAMES, RENDER_KEEP_FRAMES);
-            if drifted > 0 {
-                RENDER_DRIFT_DROPS.fetch_add(drifted as u64, Ordering::Relaxed);
-                need_aec_reset = true;
-            }
-            if need_aec_reset && aec_active {
+            if new_device && aec_active {
                 sender.reset_aec();
             }
             let (frames, rest) = cap_48.as_chunks::<FRAME>();
@@ -783,10 +767,9 @@ fn run(
             let use_duck = speakerphone.load(Ordering::Relaxed) && !aec_active;
             for frame in frames {
                 let frame: &[f32; FRAME] = frame;
-                // Drain all real playback frames produced since the previous
-                // capture step. Never inject synthetic zero-filled frames when
-                // capture runs ahead of playback.
-                while let Ok(render) = ref_rx.pop() {
+                // Everything played since the last captured frame. When capture
+                // runs ahead there is nothing, and nothing is made up.
+                while let Some(render) = reference.next() {
                     if aec_active {
                         sender.feed_render(&render);
                     }
@@ -805,7 +788,7 @@ fn run(
             cap_48.drain(..cap_48.len() - rest);
             tell(&speaking, &mut shown, who, open && sender.talking());
         } else {
-            while ref_rx.pop().is_ok() {}
+            reference.clear();
         }
         let stats = speakers.stats();
         CONCEALED.store(stats.concealed, Ordering::Relaxed);
@@ -841,28 +824,50 @@ fn raise_priority() {
 }
 
 /// How much sound to keep ready for the device: what it takes at once, and a
-/// margin for this thread waking up late. The margin starts small and grows
-/// only on a machine that ran short.
+/// margin for this thread waking up late. The margin starts small, grows on a
+/// machine that ran short, and is given back when that was only a moment.
 struct Margin<'a> {
     short: &'a AtomicU32,
     seen: u32,
     ms: u32,
+    /// When it last changed.
+    since: Instant,
+    /// How long without running short before less is tried.
+    patience: Duration,
+    /// Less is being tried.
+    trying: bool,
 }
+
+const MARGIN_MS: (u32, u32) = (8, 40);
+const PATIENCE: (Duration, Duration) = (Duration::from_secs(60), Duration::from_secs(1_800));
 
 impl<'a> Margin<'a> {
     fn new(short: &'a AtomicU32) -> Self {
         Self {
             seen: short.load(Ordering::Relaxed),
             short,
-            ms: 8,
+            ms: MARGIN_MS.0,
+            since: Instant::now(),
+            patience: PATIENCE.0,
+            trying: false,
         }
     }
 
-    fn staged(&mut self, rate: u32, need: u32) -> usize {
+    fn staged(&mut self, now: Instant, rate: u32, need: u32) -> usize {
         let short = self.short.load(Ordering::Relaxed);
         if short != self.seen {
             self.seen = short;
-            self.ms = (self.ms + 4).min(40);
+            self.ms = (self.ms + 4).min(MARGIN_MS.1);
+            self.since = now;
+            if std::mem::take(&mut self.trying) {
+                // It was needed after all. Each try may cost a gap.
+                self.patience = (self.patience * 2).min(PATIENCE.1);
+            }
+        } else if self.ms > MARGIN_MS.0 && now.saturating_duration_since(self.since) > self.patience
+        {
+            self.ms -= 4;
+            self.since = now;
+            self.trying = true;
         }
         let need = if need == 0 { rate / 100 } else { need };
         (need + rate * self.ms / 1000) as usize
@@ -897,21 +902,41 @@ static CONCEALED: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 /// Times the speakers wanted sound that was not ready.
 static SHORT: AtomicU32 = AtomicU32::new(0);
-/// Stale AEC reference frames dropped when the render ring drifted ahead.
-#[allow(dead_code)]
-static RENDER_DRIFT_DROPS: AtomicU64 = AtomicU64::new(0);
 
-/// Keeps the AEC render reference ring bounded so accumulated clock mismatch
-/// never turns into unbounded reference lag. Returns stale frames discarded.
-fn trim_render_ring(rx: &mut Consumer<[f32; FRAME]>, max_lag: usize, keep: usize) -> usize {
-    let mut dropped = 0;
-    if rx.slots() > max_lag {
-        let keep = keep.min(max_lag);
-        while rx.slots() > keep && rx.pop().is_ok() {
-            dropped += 1;
+/// What the speakers were given, for the echo canceller to find in what the
+/// microphone hears. It is given a frame for each captured one. When capture
+/// loses sound, as much is forgotten here, so the two stay in step and the
+/// canceller keeps what it has learned.
+#[derive(Default)]
+pub struct Reference {
+    frames: VecDeque<[f32; FRAME]>,
+    /// Captured samples lost, less than a frame of them.
+    missed: usize,
+}
+
+impl Reference {
+    pub fn played(&mut self, mix: &[f32; FRAME]) {
+        if self.frames.len() == REFERENCE {
+            self.frames.pop_front();
         }
+        self.frames.push_back(*mix);
     }
-    dropped
+
+    pub fn missed(&mut self, samples: u32) {
+        self.missed += samples as usize;
+        let gone = (self.missed / FRAME).min(self.frames.len());
+        self.missed %= FRAME;
+        self.frames.drain(..gone);
+    }
+
+    pub fn next(&mut self) -> Option<[f32; FRAME]> {
+        self.frames.pop_front()
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.missed = 0;
+    }
 }
 
 #[cfg(test)]
@@ -1236,6 +1261,7 @@ fn playback_thread(
     let mut announced = false;
     let mut channels = 1usize;
     let mut pending: Option<PcmBlock> = None;
+    let mut edge = Edge::default();
     let mut fed = false;
     while !stop.load(Ordering::Relaxed) {
         let switching = reset.swap(false, Ordering::Relaxed);
@@ -1298,7 +1324,7 @@ fn playback_thread(
                 SHORT.fetch_add(1, Ordering::Relaxed);
             }
             fed = enough;
-            pending = Some(take_playback(&mut consumer, channels));
+            pending = Some(take_playback(&mut consumer, &mut edge, channels));
         }
         let wrote = {
             let Some(block) = pending.as_mut() else {
@@ -1868,6 +1894,7 @@ fn open_output(
         slot: shared,
     };
     let mut fed = false;
+    let mut edge = Edge::default();
     device
         .build_output_stream_raw(
             config,
@@ -1883,7 +1910,7 @@ fn open_output(
                         SHORT.fetch_add(1, Ordering::Relaxed);
                     }
                     fed = enough;
-                    fill_captured(data, channels, consumer);
+                    fill_captured(data, channels, consumer, &mut edge);
                 }
             },
             move |err| {
@@ -2091,48 +2118,53 @@ fn push_captured(producer: &mut Producer<f32>, data: &cpal::Data, channels: usiz
 }
 
 #[cfg(not(target_os = "linux"))]
-fn fill_captured(data: &mut cpal::Data, channels: usize, consumer: &mut Consumer<f32>) {
+fn fill_captured(
+    data: &mut cpal::Data,
+    channels: usize,
+    consumer: &mut Consumer<f32>,
+    edge: &mut Edge,
+) {
     use cpal::SampleFormat::*;
     match data.sample_format() {
         F32 => {
             if let Some(samples) = data.as_slice_mut::<f32>() {
-                fill_f32(samples, channels, consumer);
+                fill_f32(samples, channels, consumer, edge);
             }
         }
         F64 => {
             if let Some(samples) = data.as_slice_mut::<f64>() {
-                fill_mapped(samples, channels, consumer, |sample| sample as f64);
+                fill_mapped(samples, channels, consumer, edge, |sample| sample as f64);
             }
         }
         I16 => {
             if let Some(samples) = data.as_slice_mut::<i16>() {
-                fill_i16(samples, channels, consumer);
+                fill_i16(samples, channels, consumer, edge);
             }
         }
         I24 => {
             if let Some(samples) = data.as_slice_mut::<cpal::I24>() {
-                fill_mapped(samples, channels, consumer, |sample| {
+                fill_mapped(samples, channels, consumer, edge, |sample| {
                     cpal::I24::new_unchecked((sample.clamp(-1.0, 1.0) * 8_388_607.0) as i32)
                 });
             }
         }
         I32 => {
             if let Some(samples) = data.as_slice_mut::<i32>() {
-                fill_mapped(samples, channels, consumer, |sample| {
+                fill_mapped(samples, channels, consumer, edge, |sample| {
                     (sample.clamp(-1.0, 1.0) * i32::MAX as f32) as i32
                 });
             }
         }
         U8 => {
             if let Some(samples) = data.as_slice_mut::<u8>() {
-                fill_mapped(samples, channels, consumer, |sample| {
+                fill_mapped(samples, channels, consumer, edge, |sample| {
                     (sample.clamp(-1.0, 1.0) * 127.0 + 128.0) as u8
                 });
             }
         }
         U16 => {
             if let Some(samples) = data.as_slice_mut::<u16>() {
-                fill_mapped(samples, channels, consumer, |sample| {
+                fill_mapped(samples, channels, consumer, edge, |sample| {
                     (sample.clamp(-1.0, 1.0) * 32767.0 + 32768.0) as u16
                 });
             }
@@ -2169,16 +2201,11 @@ fn fill_mapped<T: Copy>(
     samples: &mut [T],
     channels: usize,
     consumer: &mut Consumer<f32>,
+    edge: &mut Edge,
     map: impl Fn(f32) -> T,
 ) {
-    if channels <= 1 {
-        for sample in samples {
-            *sample = map(consumer.pop().unwrap_or(0.0));
-        }
-        return;
-    }
-    for frame in samples.chunks_mut(channels) {
-        let mapped = map(consumer.pop().unwrap_or(0.0));
+    for frame in samples.chunks_mut(channels.max(1)) {
+        let mapped = map(edge.next(consumer.pop().ok()));
         for channel in frame {
             *channel = mapped;
         }
@@ -2200,14 +2227,9 @@ fn push_f32(producer: &mut Producer<f32>, samples: &[f32], channels: usize) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn fill_f32(samples: &mut [f32], channels: usize, consumer: &mut Consumer<f32>) {
-    if channels <= 1 {
-        let (_done, rest) = consumer.pop_partial_slice(samples);
-        rest.fill(0.0);
-        return;
-    }
-    for frame in samples.chunks_mut(channels) {
-        let sample = consumer.pop().unwrap_or(0.0);
+fn fill_f32(samples: &mut [f32], channels: usize, consumer: &mut Consumer<f32>, edge: &mut Edge) {
+    for frame in samples.chunks_mut(channels.max(1)) {
+        let sample = edge.next(consumer.pop().ok());
         for channel in frame {
             *channel = sample;
         }
@@ -2215,13 +2237,35 @@ fn fill_f32(samples: &mut [f32], channels: usize, consumer: &mut Consumer<f32>) 
 }
 
 #[cfg(not(target_os = "linux"))]
-fn fill_i16(samples: &mut [i16], channels: usize, consumer: &mut Consumer<f32>) {
+fn fill_i16(samples: &mut [i16], channels: usize, consumer: &mut Consumer<f32>, edge: &mut Edge) {
     for frame in samples.chunks_mut(channels.max(1)) {
-        let sample = consumer.pop().unwrap_or(0.0);
+        let sample = edge.next(consumer.pop().ok());
         let sample = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
         for channel in frame {
             *channel = sample;
         }
+    }
+}
+
+/// Running out of sound in the middle of a wave is a click, and so is starting
+/// again there. Two milliseconds of fading is neither.
+#[derive(Default)]
+struct Edge {
+    last: f32,
+    gain: f32,
+}
+
+impl Edge {
+    fn next(&mut self, sample: Option<f32>) -> f32 {
+        const STEP: f32 = 1.0 / 96.0;
+        match sample {
+            Some(sample) => {
+                self.gain = (self.gain + STEP).min(1.0);
+                self.last = sample;
+            }
+            None => self.gain = (self.gain - STEP).max(0.0),
+        }
+        self.last * self.gain
     }
 }
 
@@ -2368,11 +2412,11 @@ fn discard_consumer(rx: &mut Consumer<f32>) {
     }
 }
 
-fn take_playback(consumer: &mut Consumer<f32>, channels: usize) -> PcmBlock {
+fn take_playback(consumer: &mut Consumer<f32>, edge: &mut Edge, channels: usize) -> PcmBlock {
     let channels = channels.max(1);
     let mut samples = Vec::with_capacity(FRAME * channels);
     for _ in 0..FRAME {
-        let sample = consumer.pop().unwrap_or(0.0);
+        let sample = edge.next(consumer.pop().ok());
         let sample = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
         for _ in 0..channels {
             samples.push(sample);
@@ -2942,13 +2986,74 @@ mod tests {
     fn the_margin_grows_only_on_a_machine_that_runs_short() {
         let short = AtomicU32::new(0);
         let mut margin = Margin::new(&short);
-        assert_eq!(margin.staged(48_000, 0), 480 + 384);
-        assert_eq!(margin.staged(48_000, 2_048), 2_048 + 384);
+        let begin = margin.since;
+        let at = |secs: u64| begin + Duration::from_secs(secs);
+        assert_eq!(margin.staged(at(0), 48_000, 0), 480 + 384);
+        assert_eq!(margin.staged(at(0), 48_000, 2_048), 2_048 + 384);
         for _ in 0..50 {
             short.fetch_add(1, Ordering::Relaxed);
-            margin.staged(48_000, 480);
+            margin.staged(at(1), 48_000, 480);
         }
-        assert_eq!(margin.staged(48_000, 480), 480 + 1_920);
+        assert_eq!(margin.staged(at(1), 48_000, 480), 480 + 1_920);
+    }
+
+    #[test]
+    fn a_busy_moment_does_not_make_the_whole_call_late() {
+        let short = AtomicU32::new(0);
+        let mut margin = Margin::new(&short);
+        let begin = margin.since;
+        let at = |secs: u64| begin + Duration::from_secs(secs);
+        for _ in 0..3 {
+            short.fetch_add(1, Ordering::Relaxed);
+            margin.staged(at(0), 48_000, 480);
+        }
+        assert_eq!(margin.ms, 20);
+        for secs in 0..=60 {
+            margin.staged(at(secs), 48_000, 480);
+        }
+        assert_eq!(margin.ms, 20, "too soon");
+        margin.staged(at(61), 48_000, 480);
+        assert_eq!(margin.ms, 16);
+        // Less was not enough, so the next try is further away.
+        short.fetch_add(1, Ordering::Relaxed);
+        margin.staged(at(70), 48_000, 480);
+        assert_eq!(margin.ms, 20);
+        margin.staged(at(180), 48_000, 480);
+        assert_eq!(margin.ms, 20);
+        margin.staged(at(191), 48_000, 480);
+        assert_eq!(margin.ms, 16);
+        for secs in 191..2_000 {
+            margin.staged(at(secs), 48_000, 480);
+        }
+        assert_eq!(margin.ms, 8);
+    }
+
+    #[test]
+    fn running_short_fades_instead_of_clicking() {
+        let wave = |n: usize| (n as f32 * 300.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.8;
+        let steepest = |pcm: &[f32]| {
+            pcm.windows(2)
+                .fold(0.0f32, |most, pair| most.max((pair[1] - pair[0]).abs()))
+        };
+        let mut edge = Edge::default();
+        let mut out = Vec::new();
+        for n in 0..4_800 {
+            // Cut near the top of the wave, and back in near the bottom.
+            let missing = (1_960..2_520).contains(&n);
+            out.push(edge.next((!missing).then(|| wave(n))));
+        }
+        let plain: Vec<f32> = (0..4_800).map(wave).collect();
+        assert!(
+            steepest(&out) < steepest(&plain) * 1.3,
+            "{}",
+            steepest(&out)
+        );
+        assert!(out[2_100..2_500].iter().all(|sample| *sample == 0.0));
+        assert_eq!(
+            out[3_000..],
+            plain[3_000..],
+            "changed when nothing is wrong"
+        );
     }
 
     #[test]
@@ -2959,37 +3064,27 @@ mod tests {
     }
 
     #[test]
-    fn render_ring_trim_bounds_lag_and_keeps_latest_frames() {
-        let (mut tx, mut rx) = RingBuffer::<[f32; FRAME]>::new(RENDER_RING);
-        for i in 0..4 {
-            let mut frame = [0.0f32; FRAME];
-            frame[0] = i as f32;
-            tx.push(frame).unwrap();
-        }
-        assert_eq!(
-            trim_render_ring(&mut rx, RENDER_MAX_LAG_FRAMES, RENDER_KEEP_FRAMES),
-            0
-        );
-        assert_eq!(rx.slots(), 4);
-
-        for i in 4..10 {
-            let mut frame = [0.0f32; FRAME];
-            frame[0] = i as f32;
-            tx.push(frame).unwrap();
-        }
-        assert_eq!(rx.slots(), 10);
-        assert_eq!(
-            trim_render_ring(&mut rx, RENDER_MAX_LAG_FRAMES, RENDER_KEEP_FRAMES),
-            8
-        );
-        assert_eq!(rx.slots(), RENDER_KEEP_FRAMES);
-        assert_eq!(rx.pop().unwrap()[0], 8.0);
-        assert_eq!(rx.pop().unwrap()[0], 9.0);
-
-        tx.push([1.0f32; FRAME]).unwrap();
-        tx.push([2.0f32; FRAME]).unwrap();
-        assert_eq!(trim_render_ring(&mut rx, 0, 5), 2);
-        assert_eq!(rx.slots(), 0);
+    fn the_echo_reference_keeps_step_with_what_was_captured() {
+        let mut reference = Reference::default();
+        let play = |reference: &mut Reference, from: usize, to: usize| {
+            for n in from..to {
+                reference.played(&[n as f32; FRAME]);
+            }
+        };
+        // A late microphone is not a reason to lose any of it.
+        play(&mut reference, 0, 20);
+        assert_eq!(reference.next().unwrap()[0], 0.0);
+        // Three and a half frames were never captured, then half of one.
+        reference.missed(FRAME as u32 * 7 / 2);
+        assert_eq!(reference.next().unwrap()[0], 4.0);
+        reference.missed(FRAME as u32 / 2);
+        assert_eq!(reference.next().unwrap()[0], 6.0);
+        // A microphone that stays away does not pile it up.
+        play(&mut reference, 20, 500);
+        assert_eq!(reference.frames.len(), REFERENCE);
+        assert_eq!(reference.next().unwrap()[0], (500 - REFERENCE) as f32);
+        reference.missed(u32::MAX);
+        assert!(reference.next().is_none());
     }
 
     #[test]

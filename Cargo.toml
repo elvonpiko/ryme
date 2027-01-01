@@ -65,6 +65,10 @@ opusic-sys = { path = "crates/opusic-sys" }
 [profile.dev.package."*"]
 opt-level = 2
 
+# The voice tests run in real time. Without this they measure the build.
+[profile.dev.package.ryme]
+opt-level = 1
+
 [profile.release]
 opt-level = 3
 lto = true

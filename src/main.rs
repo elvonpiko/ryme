@@ -4,6 +4,8 @@ slint::include_modules!();
 
 mod dsp;
 mod ear;
+#[cfg(test)]
+mod echo_test;
 mod intent;
 mod live;
 mod local;

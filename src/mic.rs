@@ -28,6 +28,15 @@ const LEVEL: f32 = 0.12;
 const GAIN: (f32, f32) = (0.5, 16.0);
 const FIRST_GAIN: f32 = 2.0;
 
+/// The speakers were playing something the microphone could have picked up.
+const FAR: f32 = 0.003;
+/// Frames an echo is still expected for after one was taken out.
+const ECHO_HOLD: u32 = 15;
+/// Speech frames in a row that open the microphone while an echo is being
+/// taken out. What is left of an echo comes in scraps. The wait is made up for
+/// by sending as much more from before it.
+const SURE: u32 = 4;
+
 type Pcm = [f32; FRAME];
 
 /// Noise suppression strength.
@@ -60,6 +69,14 @@ pub struct Mic {
     denoise: Box<DenoiseState<'static>>,
     level: Level,
     limiter: Limiter,
+    /// The frame before this one, as it was before the noise remover.
+    dry: Pcm,
+    /// 1 while the noise remover is in use. Its output is one frame late.
+    late: f32,
+    /// How loud the speakers were a moment ago.
+    far: f32,
+    /// Frames left in which an echo is expected.
+    echo: u32,
     kept: f32,
     notice: Notice,
     room: Room,
@@ -88,10 +105,14 @@ impl Mic {
             denoise: DenoiseState::new(),
             level: Level::new(),
             limiter: Limiter::new(),
+            dry: [0.0; FRAME],
+            late: 0.0,
+            far: 0.0,
+            echo: 0,
             kept: 1.0,
             notice: Notice::new(),
             room: Room::new(),
-            recent: VecDeque::with_capacity(BEFORE),
+            recent: VecDeque::with_capacity(BEFORE + SURE as usize),
             encoder,
             half: None,
             talking: false,
@@ -117,6 +138,7 @@ impl Mic {
         if let Some(aec) = self.aec.as_mut() {
             let mut clean = *render;
             sanitize_frame(&mut clean);
+            self.far = self.far.max(rms(&clean));
             aec.feed_render(&clean);
         }
     }
@@ -144,10 +166,18 @@ impl Mic {
         // One sample that is not a number would stay in the filter for good.
         sanitize_frame(&mut pcm);
         // Cancel echo before HighPass so the capture matches the un-filtered render path.
+        self.echo = self.echo.saturating_sub(1);
         if let Some(aec) = self.aec.as_mut() {
+            let before = rms(&pcm);
             aec.process_capture(&mut pcm);
             sanitize_frame(&mut pcm);
+            // Half of it gone while the speakers play: that was mostly them.
+            if self.far > FAR && rms(&pcm) < before * 0.5 {
+                self.echo = ECHO_HOLD;
+            }
         }
+        self.far *= 0.93;
+        let echo = self.echo > 0;
         self.high.run(&mut pcm);
         // The detector is the same network that removes the room, so it runs
         // either way. It works in 16-bit units.
@@ -164,12 +194,19 @@ impl Mic {
         // mouse transients during speech are suppressed instead of bypassed.
         let wet = self.room.hear(&pcm, speech, mode);
         let tone = self.room.tone();
-        let wet_from = self.room.mixed;
-        self.room.mixed = wet;
-        if wet_from > 0.0 || wet > 0.0 {
-            for (n, (sample, clean)) in pcm.iter_mut().zip(cleaned).enumerate() {
-                let mix = wet_from + (wet - wet_from) * (n as f32 / FRAME as f32);
-                *sample += (clean - *sample) * mix;
+        let wet_from = std::mem::replace(&mut self.room.mixed, wet);
+        // The remover hands back the frame before this one. What is kept of the
+        // original has to be that same frame: mixed with a copy 10 ms away from
+        // it, every voice sounds as if it came through a pipe.
+        let dry = std::mem::replace(&mut self.dry, pcm);
+        let late = if mode == DenoiseMode::Off { 0.0 } else { 1.0 };
+        let late_from = std::mem::replace(&mut self.late, late);
+        if late_from > 0.0 || late > 0.0 {
+            for (n, sample) in pcm.iter_mut().enumerate() {
+                let part = n as f32 / FRAME as f32;
+                let mix = wet_from + (wet - wet_from) * part;
+                let soft = dry[n] + (cleaned[n] - dry[n]) * mix;
+                *sample += (soft - *sample) * (late_from + (late - late_from) * part);
             }
         }
         // After a sentence the remover still takes a fan for a voice. A fan
@@ -188,21 +225,25 @@ impl Mic {
             how.keep,
         );
         let level = rms(&pcm);
-        let noticed = self.notice.tick(speech, level, tone);
-        // A fan is not a quiet talker. Following it would turn the room back up.
-        self.level
-            .run(&mut pcm, level, speech > 0.8 && how.keep > 0.99 && !tone);
+        let noticed = self.notice.tick(speech, level, tone, echo);
+        // A fan is not a quiet talker, and neither is somebody else's voice from
+        // the speakers. Following either would turn it back up.
+        let own = speech > 0.8 && how.keep > 0.99 && !tone && !echo;
+        self.level.run(&mut pcm, level, own);
         self.limiter.run(&mut pcm);
         let shown = peak(&pcm);
 
-        if self.recent.len() == BEFORE {
+        if self.recent.len() == BEFORE + SURE as usize {
             self.recent.pop_front();
         }
         self.recent.push_back(pcm);
 
         let on = how.open && (how.held || noticed);
         match (self.talking, on) {
-            (false, true) => self.begin(&mut send),
+            (false, true) => {
+                let waited = if echo && !how.held { SURE as usize } else { 0 };
+                self.begin(BEFORE + waited, &mut send);
+            }
             (true, true) => self.add(pcm, 0, &mut send),
             (true, false) => self.finish(pcm, how.open, &mut send),
             (false, false) => {}
@@ -215,17 +256,16 @@ impl Mic {
         shown
     }
 
-    fn begin(&mut self, send: &mut impl FnMut(Vec<u8>)) {
+    /// Start with up to `count` frames that were captured already.
+    fn begin(&mut self, count: usize, send: &mut impl FnMut(Vec<u8>)) {
         self.talking = true;
         self.half = None;
         let _ = self.encoder.reset_state();
-        let mut frames = [[0.0f32; FRAME]; BEFORE];
-        let mut count = 0;
-        while let Some(pcm) = self.recent.pop_front() {
-            if count < BEFORE {
-                frames[count] = pcm;
-                count += 1;
-            }
+        let mut frames = [[0.0f32; FRAME]; BEFORE + SURE as usize];
+        let count = count.min(self.recent.len());
+        let old = self.recent.len() - count;
+        for (slot, pcm) in frames.iter_mut().zip(self.recent.drain(..).skip(old)) {
+            *slot = pcm;
         }
         let now = self.clock;
         for (index, pcm) in frames[..count].iter().enumerate() {
@@ -439,6 +479,8 @@ impl Room {
 /// Decides when somebody is talking.
 struct Notice {
     hold: u32,
+    /// Frames of speech in a row.
+    sure: u32,
     /// The quiet level of this room.
     floor: f32,
 }
@@ -447,13 +489,14 @@ impl Notice {
     fn new() -> Self {
         Self {
             hold: 0,
+            sure: 0,
             floor: 0.001,
         }
     }
 
     /// Starting takes a clear sign. Continuing takes much less, or a soft
     /// syllable in the middle of a sentence would end it.
-    fn tick(&mut self, speech: f32, level: f32, tone: bool) -> bool {
+    fn tick(&mut self, speech: f32, level: f32, tone: bool, echo: bool) -> bool {
         let above = level > (self.floor * 4.0).max(0.002);
         self.floor = if level < self.floor {
             self.floor * 0.9 + level * 0.1
@@ -471,7 +514,8 @@ impl Notice {
         } else {
             level > 0.0005 && (speech > 0.7 || (speech > 0.5 && above))
         };
-        if sign {
+        self.sure = if sign { self.sure + 1 } else { 0 };
+        if sign && (self.hold > 0 || !echo || self.sure >= SURE) {
             self.hold = HOLD;
         } else {
             self.hold = self.hold.saturating_sub(1);

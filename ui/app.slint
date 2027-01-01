@@ -2,10 +2,9 @@ import "../fonts/SpaceGrotesk-Regular.ttf";
 import "../fonts/SpaceGrotesk-Medium.ttf";
 import "../fonts/SpaceGrotesk-Bold.ttf";
 
-export struct Member { name: string, initial: string, tint: color, muted: bool, speaking: bool }
 export struct Seat { name: string, initial: string, tint: color, muted: bool, speaking: bool, id: int, quiet: bool, mine: bool, gain: float }
 export struct Band { seats: [Seat] }
-export struct Channel { name: string, members: [Member] }
+export struct Channel { name: string, count: int }
 export struct Line { author: string, body: string, mine: bool, link: string }
 
 global Theme {
@@ -190,7 +189,10 @@ component Hairline inherits Rectangle {
 component Field inherits Rectangle {
     in property <string> placeholder;
     in-out property <string> value;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: edit.has-focus;
     callback submitted();
+    forward-focus: edit;
     height: 36px;
     vertical-stretch: 0;
     border-radius: 10px;
@@ -230,6 +232,7 @@ component Field inherits Rectangle {
             height: parent.height;
             vertical-alignment: center;
             text <=> root.value;
+            enabled: root.enabled;
             single-line: true;
             color: Theme.ink;
             font-family: Theme.sans;
@@ -284,6 +287,86 @@ component Switch inherits Rectangle {
         width: 100%;
         height: 100%;
         clicked => { root.on = !root.on; }
+    }
+}
+
+// A sound device. A click opens the names under the row, and a name picks it.
+component DeviceRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> current;
+    in property <bool> open;
+    in property <[string]> names;
+    in property <int> at;
+    out property <length> closed-height: 34px;
+    callback toggled();
+    callback picked(int);
+
+    Rectangle {
+        height: root.closed-height;
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: root.title; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
+            Text {
+                horizontal-stretch: 1;
+                text: root.current;
+                color: head.has-hover ? Theme.signal : Theme.muted;
+                font-family: Theme.sans;
+                font-size: 14px;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-alignment: right;
+            }
+            VerticalLayout {
+                alignment: center;
+                Path {
+                    width: 10px;
+                    height: 6px;
+                    viewbox-width: 10;
+                    viewbox-height: 6;
+                    commands: root.open ? "M 1 5 L 5 1 L 9 5" : "M 1 1 L 5 5 L 9 1";
+                    stroke: head.has-hover ? Theme.signal : Theme.muted;
+                    stroke-width: 1.5px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                }
+            }
+        }
+        head := TouchArea {
+            accessible-role: button;
+            accessible-label: root.title;
+            clicked => { root.toggled(); }
+        }
+    }
+    if root.open : VerticalLayout {
+        padding-bottom: 6px;
+        for name[i] in root.names : Rectangle {
+            height: 28px;
+            border-radius: 8px;
+            background: root.at == i ? Theme.elevated : (pick.has-hover ? Theme.surface : transparent);
+            if root.at == i : Rectangle {
+                x: 10px;
+                width: 2px;
+                height: 12px;
+                border-radius: 1px;
+                background: Theme.signal;
+            }
+            Text {
+                x: 22px;
+                width: parent.width - 32px;
+                height: 100%;
+                text: name;
+                color: root.at == i ? Theme.ink : Theme.muted;
+                font-family: Theme.sans;
+                font-size: 13px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            pick := TouchArea {
+                accessible-role: button;
+                accessible-label: name;
+                clicked => { root.picked(i); }
+            }
+        }
     }
 }
 
@@ -456,7 +539,8 @@ export component MainWindow inherits Window {
     callback request-close();
     callback minimize();
     callback submit-join();
-    callback send-chat(string);
+    // False when the line was refused. It stays in the field to be fixed.
+    callback send-chat(string) -> bool;
     callback copy-link(string);
     callback set-mute(bool);
     callback set-deafen(bool);
@@ -465,24 +549,26 @@ export component MainWindow inherits Window {
     callback logout();
     callback forget-server();
     callback set-ptt(bool);
-    callback set-denoise(bool);
     callback set-denoise-mode(int);
     callback set-aec(bool);
     callback set-minimize-to-tray(bool);
-    callback set-speakerphone(bool);
     callback quit-app();
     callback v-key(bool);
+    // The chat field has the keyboard, so the talk key is only a letter.
+    callback set-typing(bool);
+    // Settings shows the microphone level. Nothing else needs it.
+    callback watch-level(bool);
+    callback status(string);
     callback tune(float);
     callback hush(bool);
     callback confirm-yes();
     callback confirm-no();
     callback open-invite(string);
     callback check-update();
-    callback cycle-input();
-    callback cycle-output();
+    callback list-devices(int);
+    callback pick-device(int);
     callback test-speakers();
     callback choose-key(string);
-    callback copy-status();
 
     in-out property <int> joined: -1;
     in-out property <int> panel: 0; // 0 home, 1 channels, 2 chat, 3 settings
@@ -494,11 +580,9 @@ export component MainWindow inherits Window {
     in-out property <string> draft: "";
     in-out property <bool> joining: false;
     in-out property <bool> reconnecting: false;
-    in-out property <bool> tcp: false;
     in-out property <bool> ping-on: false;
     in-out property <bool> ping-hot: false;
     in-out property <string> ping-text: "";
-    in-out property <string> health-line: "0 concealed · 0 late · 0 mic drops";
     in-out property <string> transport-badge: "";
     in-out property <string> telemetry-line: "";
     in-out property <string> toast: "";
@@ -518,10 +602,8 @@ export component MainWindow inherits Window {
     changed ptt => {
         root.set-ptt(root.ptt);
     }
-    in-out property <bool> denoise: true;
-    changed denoise => {
-        root.set-denoise(root.denoise);
-    }
+    // How far the talk key reaches here. It differs by system.
+    in-out property <string> ptt-note: "";
     in-out property <int> denoise-mode: 1; // 0 Off, 1 Balanced, 2 Strong
     in-out property <bool> aec-on: true;
     changed aec-on => {
@@ -531,18 +613,20 @@ export component MainWindow inherits Window {
     changed minimize-to-tray => {
         root.set-minimize-to-tray(root.minimize-to-tray);
     }
-    in-out property <bool> speakerphone: false;
-    changed speakerphone => {
-        root.set-speakerphone(root.speakerphone);
-    }
     in-out property <string> talk-key: "V";
     in-out property <bool> capture-key: false;
     in-out property <bool> keyed: false;
     in-out property <float> mic-level: 0;
     in-out property <string> input-name: "Default";
     in-out property <string> output-name: "Default";
+    in-out property <int> device-list: 0; // 0 closed, 1 microphones, 2 speakers
+    in-out property <[string]> devices: [];
+    in-out property <int> device-at: -1;
     in-out property <bool> input-fault: false;
     in-out property <string> mic-line: !root.inside ? "Disconnected" : root.joined < 0 ? "Not in a room" : root.input-fault ? "No microphone" : root.muted ? "Muted" : root.deafened ? "Deafened · others hear you" : root.ptt ? (root.keyed ? "Mic live" : "Hold " + root.talk-key + " to talk") : "Mic live";
+    changed mic-line => {
+        root.status(root.mic-line);
+    }
     in-out property <[Band]> bands: [];
     in-out property <int> picked: -1;
     in-out property <string> picked-name: "";
@@ -556,10 +640,21 @@ export component MainWindow inherits Window {
     changed panel => {
         if (root.panel == 2) {
             root.chat-dot = false;
+        } else {
+            root.typing = false;
+            if (root.inside) {
+                keys.focus();
+            }
         }
-        if (root.inside && root.panel != 2) {
-            keys.focus();
+        if (root.panel != 3) {
+            root.capture-key = false;
+            root.device-list = 0;
         }
+        root.watch-level(root.panel == 3);
+    }
+    in-out property <bool> typing: false;
+    changed typing => {
+        root.set-typing(root.typing);
     }
     in-out property <[Channel]> channels: [];
     in-out property <[Line]> lines: [];
@@ -573,7 +668,30 @@ export component MainWindow inherits Window {
         triggered => { root.update-note = ""; }
     }
 
+    // One step back: the question, the key prompt, the device list, the page.
+    function step-back() -> bool {
+        if (root.confirming) {
+            root.confirm-no();
+            return true;
+        }
+        if (root.capture-key) {
+            root.capture-key = false;
+            return true;
+        }
+        if (root.device-list != 0) {
+            root.device-list = 0;
+            return true;
+        }
+        if (root.panel != 0) {
+            root.panel = 0;
+            return true;
+        }
+        return false;
+    }
+
     keys := FocusScope {
+        // Tab stays in the field that has the keyboard.
+        focus-on-tab-navigation: false;
         x: 0px;
         y: 0px;
         width: 0px;
@@ -583,19 +701,8 @@ export component MainWindow inherits Window {
                 root.quit-app();
                 return accept;
             }
-            if (event.text == Key.Escape) {
-                if (root.confirming) {
-                    root.confirm-no();
-                    return accept;
-                }
-                if (root.capture-key) {
-                    root.capture-key = false;
-                    return accept;
-                }
-                if (root.panel != 0) {
-                    root.panel = 0;
-                    return accept;
-                }
+            if (event.text == Key.Escape && root.step-back()) {
+                return accept;
             }
             if (root.capture-key) {
                 root.choose-key(event.text);
@@ -652,6 +759,18 @@ export component MainWindow inherits Window {
                 root.quit-app();
                 return accept;
             }
+            // The chat field is the only one in a room. Tab would come back to it
+            // with the whole line selected, and the next letter would erase it.
+            if (root.inside && (event.text == Key.Tab || event.text == Key.Backtab)) {
+                return accept;
+            }
+            reject
+        }
+        // A text field has the focus instead of `keys`. It passes Escape up here.
+        key-pressed(event) => {
+            if (event.text == Key.Escape && root.step-back()) {
+                return accept;
+            }
             reject
         }
 
@@ -697,7 +816,11 @@ export component MainWindow inherits Window {
                         Rectangle { x: 15px; y: 12px; width: 4px; height: 4px; border-radius: 2px; background: gear-ta.has-hover ? Theme.signal : Theme.muted; }
                         Rectangle { x: 11px; y: 17px; width: 4px; height: 4px; border-radius: 2px; background: gear-ta.has-hover ? Theme.signal : Theme.muted; }
                         if root.update-label != "": Rectangle { x: 16px; y: 4px; width: 6px; height: 6px; border-radius: 3px; background: Theme.signal; }
-                        gear-ta := TouchArea { clicked => { root.panel = 3; } }
+                        gear-ta := TouchArea {
+                            accessible-role: button;
+                            accessible-label: "Settings";
+                            clicked => { root.panel = 3; }
+                        }
                     }
                     Rectangle {
                         width: 28px;
@@ -760,7 +883,8 @@ export component MainWindow inherits Window {
                     font-size: 21px;
                     font-weight: 700;
                     vertical-alignment: center;
-                    horizontal-stretch: 0;
+                    horizontal-stretch: 1;
+                    overflow: elide;
                 }
                 VerticalLayout {
                     width: 28px;
@@ -804,8 +928,8 @@ export component MainWindow inherits Window {
                 horizontal-stretch: 1;
                 text: (root.reconnecting ? "Reconnecting."
                     : root.joined < 0 ? root.mic-line
-                    : root.channels[root.joined].members.length == 0 ? root.mic-line + " · Empty"
-                    : root.mic-line + " · " + root.channels[root.joined].members.length + " in channel");
+                    : root.channels[root.joined].count == 0 ? root.mic-line + " · Empty"
+                    : root.mic-line + " · " + root.channels[root.joined].count + " in channel");
                 color: Theme.muted;
                 font-family: Theme.sans;
                 font-size: 13px;
@@ -923,7 +1047,7 @@ export component MainWindow inherits Window {
         }
 
         if root.picked >= 0 : Rectangle {
-            height: 40px;
+            height: 34px;
             HorizontalLayout {
                 padding-left: 18px;
                 padding-right: 16px;
@@ -941,17 +1065,17 @@ export component MainWindow inherits Window {
                 }
                 level := Rectangle {
                     width: 128px;
-                    height: 20px;
                     background: transparent;
                     Rectangle {
-                        y: 8px;
+                        y: (parent.height - self.height) / 2;
                         width: 100%;
                         height: 4px;
                         border-radius: 2px;
                         background: Theme.frame;
                     }
                     Rectangle {
-                        y: 8px;
+                        x: 0px;
+                        y: (parent.height - self.height) / 2;
                         width: parent.width * (root.picked-gain / 2);
                         height: 4px;
                         border-radius: 2px;
@@ -959,7 +1083,7 @@ export component MainWindow inherits Window {
                     }
                     Rectangle {
                         x: parent.width * (root.picked-gain / 2) - 6px;
-                        y: 4px;
+                        y: (parent.height - self.height) / 2;
                         width: 12px;
                         height: 12px;
                         border-radius: 6px;
@@ -1021,8 +1145,9 @@ export component MainWindow inherits Window {
             alignment: start;
             Pill { glyph: "mic"; active: root.muted; clicked => { root.muted = !root.muted; root.set-mute(root.muted); } }
             Pill { glyph: "speaker"; active: root.deafened; clicked => { root.deafened = !root.deafened; root.set-deafen(root.deafened); } }
-            Pill { glyph: "chat"; pip: root.chat-dot; clicked => { root.panel = 2; } }
-            Pill { label: "Leave"; hue: Theme.danger; clicked => { root.leave-channel(); } }
+            // Outside a room there is nobody to write to and nothing to leave.
+            if root.joined >= 0 : Pill { glyph: "chat"; pip: root.chat-dot; clicked => { root.panel = 2; } }
+            if root.joined >= 0 : Pill { label: "Leave"; hue: Theme.danger; clicked => { root.leave-channel(); } }
         }
     }
 
@@ -1043,6 +1168,8 @@ export component MainWindow inherits Window {
         }
 
         VerticalLayout {
+            width: 100%;
+            height: 100%;
             Rectangle {
                 height: 56px;
                 WindowMoveArea {}
@@ -1074,7 +1201,11 @@ export component MainWindow inherits Window {
                                     stroke-line-cap: round;
                                     stroke-line-join: round;
                                 }
-                                back-ta := TouchArea { clicked => { root.panel = 0; } }
+                                back-ta := TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: "Back";
+                                    clicked => { root.panel = 0; }
+                                }
                             }
                         }
                         VerticalLayout {
@@ -1141,17 +1272,21 @@ export component MainWindow inherits Window {
 
             Hairline { }
 
-            if root.panel == 1 : Flickable {
+            if root.panel == 1 : Rectangle {
                 vertical-stretch: 1;
+                clip: true;
+                Flickable {
+                width: 100%;
+                height: 100%;
                 content-width: self.width;
                 content-height: channel-rows.preferred-height;
                 channel-rows := VerticalLayout {
-                width: parent.width;
-                padding-left: 18px;
-                padding-right: 18px;
-                padding-top: 8px;
-                padding-bottom: 16px;
-                spacing: 2px;
+                    width: parent.width;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-top: 8px;
+                    padding-bottom: 16px;
+                    spacing: 2px;
                 for channel[ci] in root.channels : Rectangle {
                     height: 44px;
                     border-radius: 10px;
@@ -1185,7 +1320,7 @@ export component MainWindow inherits Window {
                             }
                         }
                         Text {
-                            text: channel.members.length > 0 ? "" + channel.members.length : "";
+                            text: channel.count > 0 ? "" + channel.count : "";
                             color: Theme.muted;
                             font-family: Theme.sans;
                             font-size: 14px;
@@ -1195,14 +1330,19 @@ export component MainWindow inherits Window {
                     }
                 }
                 }
+                }
             }
 
             // The list takes the space above the field, so a full thread
             // scrolls inside that box and the last line stays above the field.
             if root.panel == 2 : VerticalLayout {
                 vertical-stretch: 1;
-                chat-view := Flickable {
+                Rectangle {
                     vertical-stretch: 1;
+                    clip: true;
+                chat-view := Flickable {
+                    width: 100%;
+                    height: 100%;
                     content-width: self.width;
                     content-height: chat-lines.preferred-height;
                     property <bool> stick: true;
@@ -1214,6 +1354,7 @@ export component MainWindow inherits Window {
                     }
                     changed span => { self.pin-bottom(); }
                     changed height => { self.pin-bottom(); }
+                    changed content-height => { self.pin-bottom(); }
                     changed content-y => {
                         self.stick = self.content-y <= min(0px, self.height - self.content-height) + 8px;
                     }
@@ -1265,6 +1406,7 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                }
                 VerticalLayout {
                     vertical-stretch: 0;
                     padding-left: 22px;
@@ -1274,9 +1416,14 @@ export component MainWindow inherits Window {
                     Field {
                         placeholder: "Say something";
                         value <=> root.draft;
+                        // The page opens ready to type.
+                        init => {
+                            self.focus();
+                            root.typing = true;
+                        }
+                        changed has-focus => { root.typing = self.has-focus; }
                         submitted => {
-                            if (root.draft != "") {
-                                root.send-chat(root.draft);
+                            if (root.draft != "" && root.send-chat(root.draft)) {
                                 root.draft = "";
                             }
                         }
@@ -1286,10 +1433,24 @@ export component MainWindow inherits Window {
 
             if root.panel == 3 : VerticalLayout {
                 vertical-stretch: 1;
-                Flickable {
+                Rectangle {
                     vertical-stretch: 1;
+                    clip: true;
+                settings-view := Flickable {
+                    width: 100%;
+                    height: 100%;
                     content-width: self.width;
                     content-height: settings-rows.preferred-height;
+                    // The names open under their row, so the row moves to the top.
+                    // Only one list is open, so the microphone row above is closed.
+                    property <int> listed: root.device-list;
+                    changed listed => {
+                        if (self.listed == 1) {
+                            self.content-y = -mic-row.y;
+                        } else if (self.listed == 2) {
+                            self.content-y = -(mic-row.y + mic-row.closed-height + level-row.height);
+                        }
+                    }
                     settings-rows := VerticalLayout {
                         width: parent.width;
                         padding-left: 22px;
@@ -1300,16 +1461,16 @@ export component MainWindow inherits Window {
                         Rectangle {
                             height: 34px;
                             HorizontalLayout {
-                                alignment: space-between;
+                                spacing: 16px;
                                 Text { text: "Name"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
-                                Text { text: root.display-name; color: Theme.muted; font-family: Theme.sans; font-size: 14px; vertical-alignment: center; }
+                                Text { text: root.display-name; horizontal-stretch: 1; overflow: elide; horizontal-alignment: right; color: Theme.muted; font-family: Theme.sans; font-size: 14px; vertical-alignment: center; }
                             }
                         }
                         if root.ping-on : Rectangle {
                             height: 34px;
                             HorizontalLayout {
                                 alignment: space-between;
-                                Text { text: "Server RTT"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
+                                Text { text: "Connection"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
                                 Text {
                                     text: root.ping-text;
                                     color: root.ping-hot ? Theme.danger : Theme.signal;
@@ -1320,60 +1481,16 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        Rectangle {
-                            height: 34px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text { text: "Audio"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
-                                Text {
-                                    text: root.health-line;
-                                    color: Theme.muted;
-                                    font-family: Theme.sans;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                }
-                            }
+                        mic-row := DeviceRow {
+                            title: "Microphone";
+                            current: root.input-name;
+                            open: root.device-list == 1;
+                            names: root.devices;
+                            at: root.device-at;
+                            toggled => { root.list-devices(1); }
+                            picked(i) => { root.pick-device(i); }
                         }
-                        Rectangle {
-                            height: 34px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text { text: "Status"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
-                                Text {
-                                    text: "Copy";
-                                    color: status-copy.has-hover ? Theme.signal : Theme.muted;
-                                    font-family: Theme.sans;
-                                    font-size: 14px;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            status-copy := TouchArea {
-                                width: 100%;
-                                height: 100%;
-                                accessible-role: button;
-                                accessible-label: "Copy status";
-                                clicked => { root.copy-status(); }
-                            }
-                        }
-                        Rectangle {
-                            height: 34px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text { text: "Microphone"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
-                                Text {
-                                    text: root.input-name;
-                                    color: mic-row.has-hover ? Theme.signal : Theme.muted;
-                                    font-family: Theme.sans;
-                                    font-size: 14px;
-                                    vertical-alignment: center;
-                                    width: 140px;
-                                    overflow: elide;
-                                    horizontal-alignment: right;
-                                }
-                            }
-                            mic-row := TouchArea { clicked => { root.cycle-input(); } }
-                        }
-                        Rectangle {
+                        level-row := Rectangle {
                             height: 10px;
                             Rectangle {
                                 y: 4px;
@@ -1382,6 +1499,7 @@ export component MainWindow inherits Window {
                                 border-radius: 1px;
                                 background: transparent;
                                 Rectangle {
+                                    x: 0px;
                                     width: parent.width * root.mic-level;
                                     height: 100%;
                                     border-radius: 1px;
@@ -1389,27 +1507,20 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        Rectangle {
-                            height: 34px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text { text: "Speakers"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
-                                Text {
-                                    text: root.output-name;
-                                    color: speaker-row.has-hover ? Theme.signal : Theme.muted;
-                                    font-family: Theme.sans;
-                                    font-size: 14px;
-                                    vertical-alignment: center;
-                                    width: 140px;
-                                    overflow: elide;
-                                    horizontal-alignment: right;
-                                }
-                            }
-                            speaker-row := TouchArea { clicked => { root.cycle-output(); } }
+                        speaker-row := DeviceRow {
+                            title: "Speakers";
+                            current: root.output-name;
+                            open: root.device-list == 2;
+                            names: root.devices;
+                            at: root.device-at;
+                            toggled => { root.list-devices(2); }
+                            picked(i) => { root.pick-device(i); }
                         }
                         Rectangle {
                             height: 28px;
                             Text {
+                                x: 0px;
+                                height: 100%;
                                 text: "Test speakers";
                                 color: tone-row.has-hover ? Theme.signal : Theme.muted;
                                 font-family: Theme.sans;
@@ -1451,23 +1562,14 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        Text {
-                            text: "Windows sees this key in other apps. Linux and Mac see it while this window is focused. Linux also reads the keyboard when the session allows it.";
-                            wrap: word-wrap;
-                            color: Theme.muted;
-                            font-family: Theme.sans;
-                            font-size: 11px;
-                        }
-                        Rectangle { height: 8px; }
-                        Rectangle {
-                            height: 36px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text { text: "Soften noise"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
-                                VerticalLayout {
-                                    alignment: center;
-                                    Switch { on <=> root.denoise; }
-                                }
+                        if root.ptt && root.ptt-note != "" : VerticalLayout {
+                            padding-bottom: 6px;
+                            Text {
+                                text: root.ptt-note;
+                                wrap: word-wrap;
+                                color: Theme.muted;
+                                font-family: Theme.sans;
+                                font-size: 11px;
                             }
                         }
                         Rectangle {
@@ -1560,42 +1662,31 @@ export component MainWindow inherits Window {
                             height: 36px;
                             HorizontalLayout {
                                 alignment: space-between;
-                                Text { text: "Minimize to tray on close"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
+                                Text { text: "Close to tray during a call"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
                                 VerticalLayout {
                                     alignment: center;
                                     Switch { on <=> root.minimize-to-tray; }
                                 }
                             }
                         }
-                        Rectangle {
-                            height: 36px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text { text: "Speakerphone"; color: Theme.ink; font-family: Theme.sans; font-size: 14px; font-weight: 500; vertical-alignment: center; }
-                                VerticalLayout {
-                                    alignment: center;
-                                    Switch { on <=> root.speakerphone; }
-                                }
-                            }
-                        }
-                        Text {
-                            text: "Speakerphone turns your microphone down while others talk, so they do not hear themselves. Leave it off with a headset.";
-                            wrap: word-wrap;
-                            color: Theme.muted;
-                            font-family: Theme.sans;
-                            font-size: 11px;
-                        }
                     }
                 }
+                }
+                Hairline { }
+                Rectangle {
+                    vertical-stretch: 0;
+                    background: Theme.bg;
                 VerticalLayout {
+                    width: 100%;
                     padding-left: 22px;
                     padding-right: 22px;
-                    padding-top: 2px;
+                    padding-top: 8px;
                     padding-bottom: 14px;
                     spacing: 8px;
                     if root.can-update && root.update-note != "" : Text {
                         text: root.update-note;
                         wrap: word-wrap;
+                        vertical-stretch: 0;
                         color: root.update-note-danger ? Theme.danger : (root.update-label != "" ? Theme.signal : Theme.muted);
                         font-family: Theme.sans;
                         font-size: 13px;
@@ -1656,6 +1747,7 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -1744,6 +1836,7 @@ export component MainWindow inherits Window {
                 Field {
                     placeholder: "What friends call you";
                     value <=> root.display-name;
+                    enabled: !root.inside;
                 }
                 Rectangle { height: 8px; }
                 Text {
@@ -1756,6 +1849,7 @@ export component MainWindow inherits Window {
                 Field {
                     placeholder: "https://ryme.chat/#…";
                     value <=> root.invite;
+                    enabled: !root.inside;
                 }
             }
 
@@ -1804,7 +1898,7 @@ export component MainWindow inherits Window {
         property <bool> is-danger: root.toast != "" && root.toast-danger;
         property <bool> open: self.active-toast != "";
         x: 22px;
-        y: parent.height - self.height - 64px;
+        y: parent.height - self.height - (root.picked >= 0 ? 98px : 64px);
         width: open ? text-w + 24px : 8px;
         height: open ? max(toast-line.preferred-height + 20px, 36px) : 8px;
         border-radius: open ? 14px : 4px;

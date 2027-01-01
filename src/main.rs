@@ -3,6 +3,8 @@
 slint::include_modules!();
 
 mod dsp;
+// `health_line` and `set_speakerphone` have no caller left. Drop this with them.
+#[allow(dead_code)]
 mod ear;
 mod intent;
 mod live;
@@ -232,23 +234,12 @@ fn keep_in_tray(ui: &MainWindow, shutdown: live::Shutdown) -> Result<(), slint::
     });
     tray.show()?;
     shutdown.set_has_tray(true);
+    tray.set_mic_status(ui.get_mic_line());
     let tray_weak = tray.as_weak();
-    let ui_weak = ui.as_weak();
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        std::time::Duration::from_millis(400),
-        move || {
-            let Some(ui) = ui_weak.upgrade() else {
-                return;
-            };
-            let Some(tray) = tray_weak.upgrade() else {
-                return;
-            };
-            tray.set_mic_status(ui.get_mic_line());
-        },
-    );
-    let result = ui.run();
-    timer.stop();
-    result
+    ui.on_status(move |line| {
+        if let Some(tray) = tray_weak.upgrade() {
+            tray.set_mic_status(line);
+        }
+    });
+    ui.run()
 }

@@ -8,6 +8,7 @@ pub struct Saved {
     pub invite: String,
     pub channel: String,
     pub resume: bool,
+    /// Older versions kept noise suppression here as a switch. See [`denoise_mode`].
     pub denoise: bool,
     pub muted: bool,
     pub deaf: bool,
@@ -34,7 +35,7 @@ fn parse(text: &str) -> Option<Saved> {
     let name = lines.next()?.to_string();
     let invite = lines.next()?.to_string();
     let channel = lines.next().unwrap_or("Lobby").to_string();
-    let resume = lines.next()? == "1";
+    let resume = lines.next().is_some_and(|line| line == "1");
     let denoise = lines.next().map(|line| line != "0").unwrap_or(true);
     let muted = lines.next().map(|line| line == "1").unwrap_or(false);
     let deaf = lines.next().map(|line| line == "1").unwrap_or(false);
@@ -354,7 +355,6 @@ pub struct AudioPref {
     pub input: String,
     pub output: String,
     pub key: char,
-    pub speakerphone: bool,
     pub aec: bool,
     /// 0 = Off, 1 = Balanced (default), 2 = Strong.
     pub denoise_mode: u8,
@@ -378,7 +378,9 @@ fn parse_audio(text: &str) -> AudioPref {
         .filter(|ch| ch.is_ascii_alphabetic())
         .map(|ch| ch.to_ascii_uppercase())
         .unwrap_or('V');
-    let speakerphone = lines.next().is_some_and(|line| line == "1");
+    // Line 4 was the speakerphone switch. It is read past so the lines after it
+    // keep their places.
+    let _legacy_speakerphone = lines.next();
     let aec = lines.next().map(|line| line != "0").unwrap_or(true);
     let denoise_mode = match lines.next() {
         Some("0") => 0,
@@ -393,7 +395,6 @@ fn parse_audio(text: &str) -> AudioPref {
         input,
         output,
         key,
-        speakerphone,
         aec,
         denoise_mode,
         minimize_to_tray,
@@ -408,10 +409,9 @@ fn format_audio(pref: &AudioPref) -> String {
     };
     let mode = pref.denoise_mode.min(2);
     format!(
-        "{}\n{}\n{key}\n{}\n{}\n{mode}\n0\n{}\n",
+        "{}\n{}\n{key}\n0\n{}\n{mode}\n0\n{}\n",
         device_name(&pref.input),
         device_name(&pref.output),
-        if pref.speakerphone { "1" } else { "0" },
         if pref.aec { "1" } else { "0" },
         if pref.minimize_to_tray { "1" } else { "0" },
     )
@@ -423,6 +423,17 @@ pub fn store_audio(pref: &AudioPref) {
     };
     let body = format_audio(pref);
     let _ = write_private(&path, body.as_bytes());
+}
+
+/// The noise suppression mode to start with. The mode lives in the audio file.
+/// An older file can still hold the switch that came before it, and off there
+/// stays off.
+pub fn denoise_mode(saved_on: bool, mode: u8) -> u8 {
+    if saved_on {
+        mode.min(2)
+    } else {
+        0
+    }
 }
 
 fn device_name(name: &str) -> String {
@@ -448,9 +459,9 @@ pub fn load_switches() -> Option<Switches> {
         return None;
     }
     Some(Switches {
-        muted: lines.next()? == "1",
-        deaf: lines.next()? == "1",
-        ptt: lines.next()? == "1",
+        muted: lines.next().is_some_and(|line| line == "1"),
+        deaf: lines.next().is_some_and(|line| line == "1"),
+        ptt: lines.next().is_some_and(|line| line == "1"),
         denoise: lines.next().map(|line| line != "0").unwrap_or(true),
     })
 }
@@ -517,7 +528,7 @@ fn temp_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::parse;
 
     #[test]
@@ -539,10 +550,10 @@ mod tests {
         assert_eq!(saved.channel, "Ranked");
     }
 
-    struct TempDataDir(std::path::PathBuf);
+    pub(crate) struct TempDataDir(pub(crate) std::path::PathBuf);
 
     impl TempDataDir {
-        fn enter() -> Self {
+        pub(crate) fn enter() -> Self {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let pid = std::process::id();
@@ -586,7 +597,6 @@ mod tests {
         assert_eq!(legacy.input, "mic0");
         assert_eq!(legacy.output, "spk0");
         assert_eq!(legacy.key, 'B');
-        assert!(legacy.speakerphone);
         assert!(legacy.aec);
         assert_eq!(legacy.denoise_mode, 1);
         assert!(legacy.minimize_to_tray);
@@ -601,7 +611,6 @@ mod tests {
             input: "mic1".into(),
             output: "spk1".into(),
             key: 'g',
-            speakerphone: false,
             aec: false,
             denoise_mode: 2,
             minimize_to_tray: false,
@@ -611,6 +620,104 @@ mod tests {
         assert!(!parsed.aec);
         assert_eq!(parsed.denoise_mode, 2);
         assert!(!parsed.minimize_to_tray);
+    }
+
+    /// Write one file the way an older version left it.
+    fn old_file(home: &TempDataDir, name: &str, text: &str) {
+        std::fs::write(home.0.join(name), text).expect("write old file");
+    }
+
+    fn mode_at_start() -> u8 {
+        let saved = super::load().expect("the session loads");
+        super::denoise_mode(saved.denoise, super::load_audio().denoise_mode)
+    }
+
+    #[test]
+    fn an_old_file_with_the_noise_switch_off_starts_with_suppression_off() {
+        let home = TempDataDir::enter();
+        // Before the three modes the audio file had four lines and no mode.
+        old_file(&home, "audio", "mic0\nspk0\nB\n1\n");
+        old_file(
+            &home,
+            "session",
+            "v1\nMara\nryme://h:1/#ab\nLobby\n1\n0\n1\n0\n1\n",
+        );
+        assert_eq!(mode_at_start(), 0);
+        // With the switch on, or from a file older than the switch, it stays on.
+        old_file(&home, "session", "v1\nMara\nryme://h:1/#ab\nLobby\n1\n1\n");
+        assert_eq!(mode_at_start(), 1);
+        old_file(&home, "session", "v1\nMara\nryme://h:1/#ab\nLobby\n1\n");
+        assert_eq!(mode_at_start(), 1);
+        // A mode picked in 0.2 is kept, and so is Off.
+        old_file(&home, "session", "v1\nMara\nryme://h:1/#ab\nLobby\n1\n1\n");
+        old_file(&home, "audio", "mic0\nspk0\nV\n0\n1\n2\n0\n1\n");
+        assert_eq!(mode_at_start(), 2);
+        old_file(&home, "audio", "mic0\nspk0\nV\n0\n1\n0\n0\n1\n");
+        assert_eq!(mode_at_start(), 0);
+    }
+
+    #[test]
+    fn settings_from_0_2_keep_everything_through_a_load_and_a_save() {
+        let home = TempDataDir::enter();
+        let ticket = "ab".repeat(32);
+        let server = [7u8; 32];
+        let fp = "07".repeat(32);
+        old_file(
+            &home,
+            "session",
+            &format!("v1\nMara\nryme://h:1/#ab\nRanked\n1\n0\n1\n1\n1\n{ticket}\n"),
+        );
+        // Speakerphone on, echo cancellation off, strong, tray off.
+        old_file(&home, "audio", "plughw:1,0\nplughw:2,0\nG\n1\n0\n2\n1\n0\n");
+        old_file(
+            &home,
+            "levels",
+            &format!("v1\n{fp} 00000000000000aa 1500 1\n"),
+        );
+        for _ in 0..2 {
+            let saved = super::load().expect("the session loads");
+            assert_eq!(saved.name, "Mara");
+            assert_eq!(saved.invite, "ryme://h:1/#ab");
+            assert_eq!(saved.channel, "Ranked");
+            assert!(saved.resume && saved.muted && saved.deaf && saved.ptt);
+            assert!(!saved.denoise);
+            assert_eq!(saved.ticket, [0xab; 32]);
+            let audio = super::load_audio();
+            assert_eq!(audio.input, "plughw:1,0");
+            assert_eq!(audio.output, "plughw:2,0");
+            assert_eq!(audio.key, 'G');
+            assert!(!audio.aec);
+            assert_eq!(audio.denoise_mode, 2);
+            assert!(!audio.minimize_to_tray);
+            let levels = super::load_levels(&server);
+            assert_eq!(levels[&0xaa].gain, 1.5);
+            assert!(levels[&0xaa].quiet);
+            // The second pass reads what this version wrote.
+            super::store(&saved);
+            super::store_audio(&audio);
+            super::store_levels(&server, &levels);
+        }
+    }
+
+    #[test]
+    fn a_short_or_damaged_file_still_loads() {
+        let saved = parse("v1\nMara\nryme://h:1/#ab\n").unwrap();
+        assert_eq!(saved.name, "Mara");
+        assert!(!saved.resume);
+        assert!(saved.denoise);
+        for text in ["", "\n", "mic0", "mic0\nspk0\n7\nx\ny\nz\n\n"] {
+            let audio = super::parse_audio(text);
+            assert_eq!(audio.key, 'V');
+            assert!(audio.aec);
+            assert_eq!(audio.denoise_mode, 1);
+            assert!(audio.minimize_to_tray);
+        }
+        let home = TempDataDir::enter();
+        old_file(&home, "switches", "v1\n1\n");
+        let switches = super::load_switches().expect("the switches load");
+        assert!(switches.muted);
+        assert!(!switches.deaf && !switches.ptt);
+        assert!(switches.denoise);
     }
 
     #[test]

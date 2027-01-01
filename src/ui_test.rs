@@ -58,7 +58,7 @@ impl Card {
         });
         ui.set_channels(ModelRc::new(VecModel::from(vec![Channel {
             name: "Lobby".into(),
-            members: ModelRc::default(),
+            count: 1,
         }])));
         ui.set_ptt(true);
         ui.show().expect("show the card");
@@ -228,4 +228,57 @@ fn tab_does_not_reach_the_join_page_under_a_room() {
     card.press(Key::Tab);
     assert!(card.talk_key_works());
     assert_eq!(card.ui.get_display_name(), "Mara");
+}
+
+#[test]
+fn a_device_is_picked_by_name() {
+    let card = Card::in_a_room();
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let picked = Rc::new(RefCell::new(Vec::new()));
+    card.ui.on_list_devices({
+        let asked = asked.clone();
+        move |which| asked.borrow_mut().push(which)
+    });
+    card.ui.on_pick_device({
+        let picked = picked.clone();
+        move |at| picked.borrow_mut().push(at)
+    });
+    card.click("Settings");
+    card.click("Microphone");
+    assert_eq!(*asked.borrow(), [1]);
+    card.ui.set_devices(ModelRc::new(VecModel::from(vec![
+        SharedString::from("Default"),
+        SharedString::from("USB Mic"),
+    ])));
+    card.ui.set_device_list(1);
+    card.settle();
+    card.click("USB Mic");
+    assert_eq!(*picked.borrow(), [1]);
+    // Escape closes the list, then the page.
+    card.press(Key::Escape);
+    assert_eq!((card.ui.get_device_list(), card.ui.get_panel()), (0, 3));
+    card.press(Key::Escape);
+    assert_eq!(card.ui.get_panel(), 0);
+}
+
+#[test]
+fn a_talk_key_prompt_does_not_outlive_the_settings_page() {
+    let card = Card::in_a_room();
+    card.click("Settings");
+    card.ui.set_capture_key(true);
+    card.click("Back");
+    assert!(!card.ui.get_capture_key());
+    assert!(card.talk_key_works());
+}
+
+#[test]
+fn chat_and_leave_are_there_only_in_a_room() {
+    let card = Card::outside();
+    assert!(card.find("Mute").is_some());
+    assert!(card.find("Chat").is_none());
+    assert!(card.find("Leave").is_none());
+    card.ui.set_joined(0);
+    card.settle();
+    assert!(card.find("Chat").is_some());
+    assert!(card.find("Leave").is_some());
 }

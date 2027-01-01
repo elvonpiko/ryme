@@ -97,16 +97,6 @@ fn write_png(path: &Path, w: usize, h: usize, rgba: &[u8]) -> std::io::Result<()
     Ok(())
 }
 
-fn make_member(name: &str, initial: &str, tint: Color, muted: bool, speaking: bool) -> Member {
-    Member {
-        name: SharedString::from(name),
-        initial: SharedString::from(initial),
-        tint,
-        muted,
-        speaking,
-    }
-}
-
 fn make_seat(
     name: &str,
     initial: &str,
@@ -138,21 +128,14 @@ fn room_models(
     let koa_tint = Color::from_rgb_u8(194, 152, 212);
     let jonas_tint = Color::from_rgb_u8(217, 240, 120);
 
-    let r1_members = ModelRc::new(VecModel::from(vec![
-        make_member("Mina", "M", mina_tint, false, mina_speaking),
-        make_member("Koa", "K", koa_tint, false, koa_speaking),
-        make_member("Jonas", "J", jonas_tint, false, jonas_speaking),
-    ]));
-    let r2_members = ModelRc::new(VecModel::from(Vec::<Member>::new()));
-
     let channels = ModelRc::new(VecModel::from(vec![
         Channel {
             name: SharedString::from("Room 1"),
-            members: r1_members,
+            count: 3,
         },
         Channel {
             name: SharedString::from("Room 2"),
-            members: r2_members,
+            count: 0,
         },
     ]));
 
@@ -219,17 +202,14 @@ fn main() {
     ui.set_deafened(false);
     ui.set_chat_dot(false);
     ui.set_aec_on(true);
-    ui.set_denoise(true);
     ui.set_denoise_mode(1);
     ui.set_minimize_to_tray(true);
-    ui.set_speakerphone(false);
     ui.set_input_name(SharedString::from("Studio USB Mic"));
     ui.set_output_name(SharedString::from("Headphones"));
-    ui.set_health_line(SharedString::from("0 concealed · 0 late · 0 mic drops"));
-    ui.set_telemetry_line(SharedString::from("14 ms · 0.0%"));
+    ui.set_telemetry_line(SharedString::from("14 ms"));
     ui.set_transport_badge(SharedString::from("QUIC"));
     ui.set_ping_on(true);
-    ui.set_ping_text(SharedString::from("14 ms · 0.0%"));
+    ui.set_ping_text(SharedString::from("14 ms · QUIC"));
     ui.set_ping_hot(false);
     ui.set_lines(ModelRc::new(VecModel::from(Vec::<Line>::new())));
 

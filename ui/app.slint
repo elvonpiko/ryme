@@ -883,7 +883,8 @@ export component MainWindow inherits Window {
                     font-size: 21px;
                     font-weight: 700;
                     vertical-alignment: center;
-                    horizontal-stretch: 0;
+                    horizontal-stretch: 1;
+                    overflow: elide;
                 }
                 VerticalLayout {
                     width: 28px;
@@ -1167,6 +1168,8 @@ export component MainWindow inherits Window {
         }
 
         VerticalLayout {
+            width: 100%;
+            height: 100%;
             Rectangle {
                 height: 56px;
                 WindowMoveArea {}
@@ -1269,17 +1272,21 @@ export component MainWindow inherits Window {
 
             Hairline { }
 
-            if root.panel == 1 : Flickable {
+            if root.panel == 1 : Rectangle {
                 vertical-stretch: 1;
+                clip: true;
+                Flickable {
+                width: 100%;
+                height: 100%;
                 content-width: self.width;
                 content-height: channel-rows.preferred-height;
                 channel-rows := VerticalLayout {
-                width: parent.width;
-                padding-left: 18px;
-                padding-right: 18px;
-                padding-top: 8px;
-                padding-bottom: 16px;
-                spacing: 2px;
+                    width: parent.width;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-top: 8px;
+                    padding-bottom: 16px;
+                    spacing: 2px;
                 for channel[ci] in root.channels : Rectangle {
                     height: 44px;
                     border-radius: 10px;
@@ -1323,14 +1330,19 @@ export component MainWindow inherits Window {
                     }
                 }
                 }
+                }
             }
 
             // The list takes the space above the field, so a full thread
             // scrolls inside that box and the last line stays above the field.
             if root.panel == 2 : VerticalLayout {
                 vertical-stretch: 1;
-                chat-view := Flickable {
+                Rectangle {
                     vertical-stretch: 1;
+                    clip: true;
+                chat-view := Flickable {
+                    width: 100%;
+                    height: 100%;
                     content-width: self.width;
                     content-height: chat-lines.preferred-height;
                     property <bool> stick: true;
@@ -1342,6 +1354,7 @@ export component MainWindow inherits Window {
                     }
                     changed span => { self.pin-bottom(); }
                     changed height => { self.pin-bottom(); }
+                    changed content-height => { self.pin-bottom(); }
                     changed content-y => {
                         self.stick = self.content-y <= min(0px, self.height - self.content-height) + 8px;
                     }
@@ -1393,6 +1406,7 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                }
                 VerticalLayout {
                     vertical-stretch: 0;
                     padding-left: 22px;
@@ -1419,8 +1433,12 @@ export component MainWindow inherits Window {
 
             if root.panel == 3 : VerticalLayout {
                 vertical-stretch: 1;
-                settings-view := Flickable {
+                Rectangle {
                     vertical-stretch: 1;
+                    clip: true;
+                settings-view := Flickable {
+                    width: 100%;
+                    height: 100%;
                     content-width: self.width;
                     content-height: settings-rows.preferred-height;
                     // The names open under their row, so the row moves to the top.
@@ -1653,15 +1671,22 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                }
+                Hairline { }
+                Rectangle {
+                    vertical-stretch: 0;
+                    background: Theme.bg;
                 VerticalLayout {
+                    width: 100%;
                     padding-left: 22px;
                     padding-right: 22px;
-                    padding-top: 2px;
+                    padding-top: 8px;
                     padding-bottom: 14px;
                     spacing: 8px;
                     if root.can-update && root.update-note != "" : Text {
                         text: root.update-note;
                         wrap: word-wrap;
+                        vertical-stretch: 0;
                         color: root.update-note-danger ? Theme.danger : (root.update-label != "" ? Theme.signal : Theme.muted);
                         font-family: Theme.sans;
                         font-size: 13px;
@@ -1722,6 +1747,7 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -1872,7 +1898,7 @@ export component MainWindow inherits Window {
         property <bool> is-danger: root.toast != "" && root.toast-danger;
         property <bool> open: self.active-toast != "";
         x: 22px;
-        y: parent.height - self.height - 64px;
+        y: parent.height - self.height - (root.picked >= 0 ? 98px : 64px);
         width: open ? text-w + 24px : 8px;
         height: open ? max(toast-line.preferred-height + 20px, 36px) : 8px;
         border-radius: open ? 14px : 4px;

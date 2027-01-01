@@ -126,6 +126,23 @@ impl Card {
         self.press("v");
         *self.talk.borrow() == [true, false]
     }
+
+    fn box_of(&self, label: &str) -> (f32, f32, f32, f32) {
+        let target = self
+            .find(label)
+            .unwrap_or_else(|| panic!("no {label} on the card"));
+        let at = target.absolute_position();
+        let size = target.size();
+        (at.x, at.y, size.width, size.height)
+    }
+}
+
+fn overlaps(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
+}
+
+fn on_the_card(box_: (f32, f32, f32, f32)) -> bool {
+    box_.0 >= 0.0 && box_.1 >= 0.0 && box_.0 + box_.2 <= 384.0 && box_.1 + box_.3 <= 290.0
 }
 
 #[test]
@@ -269,6 +286,82 @@ fn a_talk_key_prompt_does_not_outlive_the_settings_page() {
     card.click("Back");
     assert!(!card.ui.get_capture_key());
     assert!(card.talk_key_works());
+}
+
+#[test]
+fn settings_footer_stays_below_the_list() {
+    let card = Card::in_a_room();
+    card.ui.set_display_name("Jonas".into());
+    card.ui.set_input_name("Studio USB Mic".into());
+    card.ui.set_output_name("Headphones".into());
+    card.ui.set_ping_on(true);
+    card.ui.set_ping_text("14 ms · QUIC".into());
+    card.click("Settings");
+    let speakers = card.box_of("Speakers");
+    let update = card.box_of("Check for update");
+    let logout = card.box_of("Log out");
+    let forget = card.box_of("Forget this server");
+    let quit = card.box_of("Quit Ryme");
+    // The row can sit against the footer clip. A covered row would put the
+    // buttons through the middle of Speakers, not a pixel past its edge.
+    assert!(
+        speakers.1 + speakers.3 <= update.1 + 2.0,
+        "settings list ran into the footer"
+    );
+    assert!(
+        !overlaps(
+            (speakers.0, speakers.1, speakers.2, speakers.3 / 2.0),
+            update
+        ) && !overlaps(
+            (speakers.0, speakers.1, speakers.2, speakers.3 / 2.0),
+            logout
+        ),
+        "settings list ran into the footer"
+    );
+    assert!(on_the_card(update) && on_the_card(logout));
+    assert!(on_the_card(forget) && on_the_card(quit));
+}
+
+#[test]
+fn a_full_chat_keeps_the_field_on_the_card() {
+    let card = Card::in_a_room();
+    let lines: Vec<crate::Line> = (0..12)
+        .map(|i| crate::Line {
+            author: "Mina".into(),
+            body: format!("Line {i} stays inside the card.").into(),
+            mine: i % 2 == 0,
+            link: "".into(),
+        })
+        .collect();
+    card.ui.set_lines(ModelRc::new(VecModel::from(lines)));
+    card.click("Chat");
+    let field = card.box_of("Say something");
+    let last = card.box_of("Line 11 stays inside the card.");
+    assert!(on_the_card(field), "the chat field left the card");
+    assert!(
+        last.1 + last.3 <= field.1,
+        "the last line ran into the field"
+    );
+
+    let card = Card::in_a_room();
+    card.click("Chat");
+    let lines: Vec<crate::Line> = (0..12)
+        .map(|i| crate::Line {
+            author: "Mina".into(),
+            body: format!("Later line {i} stays inside the card.").into(),
+            mine: i % 2 == 0,
+            link: "".into(),
+        })
+        .collect();
+    card.ui.set_lines(ModelRc::new(VecModel::from(lines)));
+    card.settle();
+    let field = card.box_of("Say something");
+    let last = card.box_of("Later line 11 stays inside the card.");
+    assert!(on_the_card(field), "the chat field left the card");
+    assert!(
+        last.1 + last.3 <= field.1,
+        "a line that arrived later ran into the field"
+    );
 }
 
 #[test]

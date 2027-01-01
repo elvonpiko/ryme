@@ -205,14 +205,78 @@ impl VoicePipe {
     }
 }
 
+/// Where commands go, and what the user last asked for. One lock covers both:
+/// a change is either in the state a move to QUIC starts from, or in the queue
+/// that the new connection reads.
+struct Desk {
+    cmd: UnboundedSender<Cmd>,
+    channel: String,
+    muted: bool,
+    deafened: bool,
+}
+
+/// Events on their way to the app. Entering a room brings its history, also
+/// when the call only moved to QUIC. Lines that were shown are left out then.
+#[derive(Clone)]
+struct Feed {
+    events: UnboundedSender<Event>,
+    shown: Arc<Mutex<Shown>>,
+}
+
+struct Shown {
+    room: String,
+    /// Lines of this room the app has.
+    lines: usize,
+    /// How many of the lines that come next are among them.
+    skip: usize,
+}
+
+impl Feed {
+    fn new(events: UnboundedSender<Event>, room: String) -> Self {
+        Self {
+            events,
+            shown: Arc::new(Mutex::new(Shown {
+                room,
+                lines: 0,
+                skip: 0,
+            })),
+        }
+    }
+
+    /// False when the app no longer listens.
+    fn send(&self, event: Event) -> bool {
+        let mut shown = self.shown.lock().unwrap();
+        match &event {
+            // History only ever comes after a join.
+            Event::Joined { channel, .. } => {
+                if *channel != shown.room {
+                    shown.room = channel.clone();
+                    shown.lines = 0;
+                }
+                shown.skip = shown.lines;
+            }
+            Event::Past { .. } if shown.skip > 0 => {
+                shown.skip -= 1;
+                return true;
+            }
+            Event::Past { .. } | Event::Chat { .. } => shown.lines += 1,
+            Event::Left => {
+                shown.room.clear();
+                shown.lines = 0;
+            }
+            _ => {}
+        }
+        self.events.send(event).is_ok()
+    }
+}
+
 #[derive(Clone)]
 pub struct Link {
-    cmd: Arc<Mutex<UnboundedSender<Cmd>>>,
-    events: UnboundedSender<Event>,
+    desk: Arc<Mutex<Desk>>,
+    feed: Feed,
     incoming: Arc<Inbox>,
     outgoing: Arc<Mutex<Outbox>>,
     resume: Arc<Mutex<[u8; 32]>>,
-    channel: Arc<Mutex<String>>,
     /// The TCP socket dying after QUIC has the seat is not a dropped call.
     quiet: Arc<AtomicBool>,
     voice_pass: Arc<AtomicBool>,
@@ -223,19 +287,21 @@ pub struct Link {
 
 impl Link {
     fn command(&self, cmd: Cmd) {
-        if let Cmd::Join(channel) = &cmd {
-            *self.channel.lock().unwrap() = channel.clone();
-        }
         if matches!(cmd, Cmd::Leave | Cmd::Join(_)) {
             self.voice_pass.store(false, Ordering::Relaxed);
-        }
-        if matches!(cmd, Cmd::Leave) {
-            self.channel.lock().unwrap().clear();
         }
         if matches!(cmd, Cmd::Logout) {
             let _ = self.stop.send(true);
         }
-        let _ = self.cmd.lock().unwrap().send(cmd);
+        let mut desk = self.desk.lock().unwrap();
+        match &cmd {
+            Cmd::Join(channel) => desk.channel = channel.clone(),
+            Cmd::Leave => desk.channel.clear(),
+            Cmd::Mute(muted) => desk.muted = *muted,
+            Cmd::Deafen(deafened) => desk.deafened = *deafened,
+            Cmd::Chat(_) | Cmd::Logout => {}
+        }
+        let _ = desk.cmd.send(cmd);
     }
 
     pub fn chat(&self, text: impl Into<String>) {
@@ -284,6 +350,9 @@ pub enum LinkError {
 }
 
 const TCP_AFTER: Duration = Duration::from_millis(300);
+/// A name can have several addresses, and one of them may lead nowhere. The
+/// next one is tried beside it after this long.
+const NEXT_ADDRESS: Duration = Duration::from_millis(500);
 /// Outgoing voice queue depth: 12 × 20 ms = 240 ms with drop-oldest semantics so
 /// transient TCP stalls never drop the newest frame.
 const TCP_VOICE_QUEUE: usize = 12;
@@ -438,88 +507,97 @@ pub async fn connect_room(
 ) -> Result<Live, LinkError> {
     let parsed = parse_invite(invite).map_err(|_| LinkError::Invite)?;
     let addrs = addresses(&parsed.host, parsed.port).await?;
-    let mut last = LinkError::Unreachable;
     let room = room.map(str::to_string);
-    for addr in addrs {
-        match open(addr, parsed.fingerprint).await {
-            Ok(Opened::Quic {
+    let (addr, opened) = open_first(addrs, parsed.fingerprint).await?;
+    match opened {
+        Opened::Quic {
+            endpoint,
+            conn,
+            tcp,
+        } => {
+            let quic = finish_quic(
                 endpoint,
                 conn,
-                tcp,
-            }) => {
-                match finish_quic(
-                    endpoint,
-                    conn,
-                    name,
-                    card,
-                    parsed.pass,
-                    resume,
-                    room.clone(),
-                )
-                .await
-                {
-                    Ok(live) => {
-                        tcp.abort();
-                        return Ok(live);
-                    }
-                    Err(LinkError::Rejected(reason)) => {
-                        tcp.abort();
-                        return Err(LinkError::Rejected(reason));
-                    }
-                    Err(LinkError::Pin) => {
-                        tcp.abort();
-                        return Err(LinkError::Pin);
-                    }
-                    Err(err) => {
-                        return match tcp.await {
-                            Ok(Ok(stream)) => {
-                                let live =
-                                    finish_tcp(stream, name, card, parsed.pass, resume, room)
-                                        .await?;
-                                // The voice path was not proved. Keep trying it.
-                                tokio::spawn(pursue_quic(
-                                    addr,
-                                    parsed.fingerprint,
-                                    name.to_string(),
-                                    card,
-                                    parsed.pass,
-                                    None,
-                                    live.link.clone(),
-                                ));
-                                Ok(live)
-                            }
-                            _ => Err(err),
-                        };
-                    }
+                name,
+                card,
+                parsed.pass,
+                resume,
+                room.clone(),
+            );
+            match quic.await {
+                Ok(live) => {
+                    tcp.abort();
+                    Ok(live)
+                }
+                Err(err @ (LinkError::Rejected(_) | LinkError::Pin)) => {
+                    tcp.abort();
+                    Err(err)
+                }
+                Err(err) => {
+                    let Ok(Ok(stream)) = tcp.await else {
+                        return Err(err);
+                    };
+                    let live = finish_tcp(stream, name, card, parsed.pass, resume, room).await?;
+                    // The voice path was not proved. Keep trying it.
+                    tokio::spawn(pursue_quic(
+                        addr,
+                        parsed.fingerprint,
+                        name.to_string(),
+                        card,
+                        parsed.pass,
+                        None,
+                        live.link.clone(),
+                    ));
+                    Ok(live)
                 }
             }
-            Ok(Opened::Tcp { stream, quic }) => {
-                let live = match finish_tcp(*stream, name, card, parsed.pass, resume, room.clone())
-                    .await
-                {
-                    Ok(live) => live,
-                    Err(err) => {
-                        quic.abort();
-                        return Err(err);
-                    }
-                };
-                let link = live.link.clone();
-                tokio::spawn(pursue_quic(
-                    addr,
-                    parsed.fingerprint,
-                    name.to_string(),
-                    card,
-                    parsed.pass,
-                    Some(quic),
-                    link,
-                ));
-                return Ok(live);
-            }
-            Err(LinkError::Pin) => return Err(LinkError::Pin),
-            Err(err) => last = err,
+        }
+        Opened::Tcp { stream, quic } => {
+            let live = match finish_tcp(*stream, name, card, parsed.pass, resume, room).await {
+                Ok(live) => live,
+                Err(err) => {
+                    quic.abort();
+                    return Err(err);
+                }
+            };
+            tokio::spawn(pursue_quic(
+                addr,
+                parsed.fingerprint,
+                name.to_string(),
+                card,
+                parsed.pass,
+                Some(quic),
+                live.link.clone(),
+            ));
+            Ok(live)
         }
     }
-    Err(last)
+}
+
+/// The first address that answers with the right certificate. The others are
+/// dropped before any of them says hello, so there is only ever one seat.
+async fn open_first(
+    addrs: Vec<SocketAddr>,
+    fingerprint: [u8; 32],
+) -> Result<(SocketAddr, Opened), LinkError> {
+    let mut waiting = addrs.into_iter();
+    let mut trying = tokio::task::JoinSet::new();
+    let mut failed = None;
+    loop {
+        if let Some(addr) = waiting.next() {
+            trying.spawn(async move { (addr, open(addr, fingerprint).await) });
+        }
+        tokio::select! {
+            done = trying.join_next() => match done {
+                Some(Ok((addr, Ok(opened)))) => return Ok((addr, opened)),
+                // A wrong certificate is the answer worth showing.
+                Some(Ok((_, Err(err)))) if failed != Some(LinkError::Pin) => failed = Some(err),
+                Some(_) => {}
+                None => return Err(failed.unwrap_or(LinkError::Unreachable)),
+            },
+            _ = tokio::time::sleep(NEXT_ADDRESS), if waiting.len() > 0 => {}
+        }
+    }
 }
 
 /// TLS on TCP, without trying QUIC. The integration test calls this.
@@ -627,7 +705,7 @@ async fn open(addr: SocketAddr, fingerprint: [u8; 32]) -> Result<Opened, LinkErr
 #[allow(clippy::too_many_arguments)]
 fn seat(
     cmd: UnboundedSender<Cmd>,
-    events: UnboundedSender<Event>,
+    feed: Feed,
     incoming: Arc<Inbox>,
     outgoing: Outbox,
     resume: [u8; 32],
@@ -637,12 +715,16 @@ fn seat(
 ) -> (Link, VoicePipe) {
     let outgoing = Arc::new(Mutex::new(outgoing));
     let link = Link {
-        cmd: Arc::new(Mutex::new(cmd)),
-        events,
+        desk: Arc::new(Mutex::new(Desk {
+            cmd,
+            channel,
+            muted: false,
+            deafened: false,
+        })),
+        feed,
         incoming: Arc::clone(&incoming),
         outgoing: Arc::clone(&outgoing),
         resume: Arc::new(Mutex::new(resume)),
-        channel: Arc::new(Mutex::new(channel)),
         quiet: Arc::new(AtomicBool::new(false)),
         voice_pass: Arc::new(AtomicBool::new(true)),
         handed: Arc::new(AtomicU64::new(0)),
@@ -716,13 +798,14 @@ async fn finish_quic(
 
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
+    let feed = Feed::new(event_tx, channel.clone());
     let (voice_out_tx, voice_out_rx) = crate::queue::newest(TCP_VOICE_QUEUE);
     let voice_in = Inbox::new(INBOX);
     let (delay_tx, delay) = tokio::sync::watch::channel(None);
     let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
     let (link, voice) = seat(
         cmd_tx,
-        event_tx.clone(),
+        feed.clone(),
         voice_in,
         Outbox::Fresh(voice_out_tx),
         resume,
@@ -737,7 +820,7 @@ async fn finish_quic(
         recv,
         buf,
         cmd_rx,
-        event_tx,
+        feed,
         voice_out_rx,
         Arc::clone(&link.incoming),
         delay_tx,
@@ -806,6 +889,7 @@ async fn finish_tcp(
 
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
+    let feed = Feed::new(event_tx, channel.clone());
     let (voice_out_tx, voice_out_rx) = crate::queue::newest(TCP_VOICE_QUEUE);
     let voice_in = Inbox::new(INBOX);
     let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
@@ -815,7 +899,7 @@ async fn finish_tcp(
     let (delay_tx, delay) = tokio::sync::watch::channel(None);
     let (link, voice) = seat(
         cmd_tx,
-        event_tx.clone(),
+        feed.clone(),
         Arc::clone(&voice_in),
         Outbox::Fresh(voice_out_tx),
         resume,
@@ -837,7 +921,7 @@ async fn finish_tcp(
     tokio::spawn(read_tcp_in(
         read,
         acc,
-        event_tx.clone(),
+        feed.clone(),
         voice_in,
         dead_tx,
         stop_rx,
@@ -845,7 +929,7 @@ async fn finish_tcp(
         pending_rx,
         delay_tx,
     ));
-    tokio::spawn(watch_tcp(dead_rx, event_tx, Arc::clone(&link.quiet)));
+    tokio::spawn(watch_tcp(dead_rx, feed, Arc::clone(&link.quiet)));
 
     Ok(Live {
         me,
@@ -1072,7 +1156,7 @@ const TCP_QUIET: Duration = Duration::from_secs(8);
 async fn read_tcp_in<R>(
     mut read: R,
     mut acc: Vec<u8>,
-    events: UnboundedSender<Event>,
+    events: Feed,
     voice_in: std::sync::Arc<Inbox>,
     dead: tokio::sync::watch::Sender<bool>,
     mut stop: tokio::sync::watch::Receiver<bool>,
@@ -1141,7 +1225,7 @@ async fn read_tcp_in<R>(
 /// `Ok(true)` when this buffer carried one of our pongs.
 fn drain_tcp_in(
     acc: &mut Vec<u8>,
-    events: &UnboundedSender<Event>,
+    events: &Feed,
     voice_in: &Inbox,
     clock: std::time::Instant,
     pending: &tokio::sync::watch::Receiver<Vec<u64>>,
@@ -1180,7 +1264,7 @@ fn drain_tcp_in(
 
 async fn watch_tcp(
     mut dead: tokio::sync::watch::Receiver<bool>,
-    events: UnboundedSender<Event>,
+    events: Feed,
     quiet: Arc<AtomicBool>,
 ) {
     if dead.changed().await.is_ok() && *dead.borrow() && !quiet.load(Ordering::SeqCst) {
@@ -1280,7 +1364,6 @@ async fn move_to_quic(
             return Err(LinkError::Unreachable);
         }
     };
-    let ticket = *link.resume.lock().unwrap();
     // Hello replaces the TCP seat. Do it only after a voice datagram has
     // echoed, so a failed check leaves the working call alone.
     if prove_media(&conn, &mut send, &mut recv, pass)
@@ -1295,87 +1378,98 @@ async fn move_to_quic(
         return Err(LinkError::Rejected("stopped".into()));
     }
     link.quiet.store(true, Ordering::SeqCst);
-    if write_msg(
-        &mut send,
-        &ClientMsg::Hello {
+    // From here on speech and commands wait for the new connection. The old
+    // queues are kept, because the server may still refuse.
+    let (voice_tx, mut voice_rx) = crate::queue::newest(TCP_VOICE_QUEUE);
+    let (cmd_tx, mut cmd_rx) = unbounded_channel();
+    let (old_cmd, mut opening, channel) = {
+        let mut desk = link.desk.lock().unwrap();
+        let mut opening = vec![ClientMsg::Hello {
             name: name.to_string(),
             card,
             pass,
-            resume: ticket,
-        },
-    )
-    .await
-    .is_err()
-    {
-        link.quiet.store(false, Ordering::SeqCst);
-        drop_quic(&endpoint, &conn);
-        return Err(LinkError::Unreachable);
+            resume: *link.resume.lock().unwrap(),
+        }];
+        // Before the join, so nobody sees or hears a muted caller as open.
+        if desk.muted {
+            opening.push(ClientMsg::Mute { muted: true });
+        }
+        if desk.deafened {
+            opening.push(ClientMsg::Deafen { deafened: true });
+        }
+        let old = std::mem::replace(&mut desk.cmd, cmd_tx);
+        (old, opening, desk.channel.clone())
+    };
+    let old_voice = std::mem::replace(&mut *link.outgoing.lock().unwrap(), Outbox::Fresh(voice_tx));
+    let rejoin = !channel.is_empty();
+    if rejoin {
+        opening.push(ClientMsg::Join { channel });
     }
+    // One write, so the caller is out of the room for no longer than it takes
+    // the server to read it.
+    let hello: Vec<u8> = opening
+        .iter()
+        .filter_map(|msg| encode_client(msg).ok())
+        .flatten()
+        .collect();
     let mut buf = Vec::new();
-    let (me, resume) = match read_msg(&mut recv, &mut buf).await {
+    let answer = match send.write_all(&hello).await {
+        Ok(()) => talk_until_answer(&conn, &mut recv, &mut buf, &mut voice_rx, link).await,
+        Err(_) => Err(LinkError::Unreachable),
+    };
+    let (me, resume) = match answer {
         Ok(ServerMsg::Welcome {
             user_id, resume, ..
         }) => (user_id, resume),
         Ok(ServerMsg::Reject { reason }) => {
+            // The TCP seat was not touched. Give it back what was said since.
+            let mut desk = link.desk.lock().unwrap();
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                let _ = old_cmd.send(cmd);
+            }
+            desk.cmd = old_cmd;
+            drop(desk);
+            *link.outgoing.lock().unwrap() = old_voice;
             link.quiet.store(false, Ordering::SeqCst);
             drop_quic(&endpoint, &conn);
             return Err(LinkError::Rejected(reason));
         }
-        _ => {
-            // Leave `quiet = true` and stop pursuing so we never emit a second
-            // Disconnected or silently resurrect a torn-down session.
-            drop_quic(&endpoint, &conn);
-            let _ = link.events.send(Event::Disconnected);
-            return Err(LinkError::Rejected("disconnected".into()));
-        }
+        _ => return Err(lost_in_the_move(&endpoint, &conn, link)),
     };
-    if *link.stop.borrow() {
-        drop_quic(&endpoint, &conn);
-        return Err(LinkError::Rejected("stopped".into()));
-    }
-    let channel = link.channel.lock().unwrap().clone();
-    let joined = if !channel.is_empty() {
-        if write_msg(&mut send, &ClientMsg::Join { channel })
-            .await
-            .is_err()
-        {
-            drop_quic(&endpoint, &conn);
-            let _ = link.events.send(Event::Disconnected);
-            return Err(LinkError::Rejected("disconnected".into()));
-        }
-        match read_msg(&mut recv, &mut buf).await {
+    let mut joined = None;
+    while rejoin && joined.is_none() {
+        match talk_until_answer(&conn, &mut recv, &mut buf, &mut voice_rx, link).await {
             Ok(ServerMsg::Joined {
                 channel,
                 members,
                 rooms,
-            }) => Some(Event::Joined {
-                channel,
-                members: peers(members),
-                rooms,
-            }),
+            }) => {
+                joined = Some(Event::Joined {
+                    channel,
+                    members: peers(members),
+                    rooms,
+                })
+            }
             Ok(ServerMsg::Reject { reason }) => {
-                link.channel.lock().unwrap().clear();
-                let _ = link.events.send(Event::Rejected { reason });
-                None
+                link.desk.lock().unwrap().channel.clear();
+                joined = Some(Event::Rejected { reason });
             }
-            _ => {
-                drop_quic(&endpoint, &conn);
-                let _ = link.events.send(Event::Disconnected);
-                return Err(LinkError::Rejected("disconnected".into()));
-            }
+            // The answer to the mute.
+            Ok(_) => {}
+            Err(_) => return Err(lost_in_the_move(&endpoint, &conn, link)),
         }
-    } else {
-        None
-    };
-    if *link.stop.borrow() {
-        drop_quic(&endpoint, &conn);
-        return Err(LinkError::Rejected("stopped".into()));
     }
-    let (voice_tx, voice_rx) = crate::queue::newest(TCP_VOICE_QUEUE);
-    let (cmd_tx, cmd_rx) = unbounded_channel();
-    *link.outgoing.lock().unwrap() = Outbox::Fresh(voice_tx);
-    *link.cmd.lock().unwrap() = cmd_tx;
     *link.resume.lock().unwrap() = resume;
+    // Without these the TCP side closes.
+    drop((old_cmd, old_voice));
+    if let Some(event) = joined {
+        link.feed.send(event);
+    }
+    link.feed.send(Event::Moved {
+        user_id: me,
+        resume,
+    });
+    // A hang-up during the move is the first thing the new connection reads.
     tokio::spawn(run(
         endpoint,
         conn,
@@ -1383,21 +1477,51 @@ async fn move_to_quic(
         recv,
         buf,
         cmd_rx,
-        link.events.clone(),
+        link.feed.clone(),
         voice_rx,
         Arc::clone(&link.incoming),
         link.delay.clone(),
         Arc::clone(&link.voice_pass),
         Arc::clone(&link.handed),
     ));
-    if let Some(event) = joined {
-        let _ = link.events.send(event);
-    }
-    let _ = link.events.send(Event::Moved {
-        user_id: me,
-        resume,
-    });
     Ok(())
+}
+
+/// The server may have moved the seat, and the answer did not arrive. `quiet`
+/// stays set, so the TCP side does not report the same call a second time.
+fn lost_in_the_move(
+    endpoint: &quinn::Endpoint,
+    conn: &quinn::Connection,
+    link: &Link,
+) -> LinkError {
+    drop_quic(endpoint, conn);
+    link.feed.send(Event::Disconnected);
+    LinkError::Rejected("disconnected".into())
+}
+
+/// The next control message. Voice goes both ways while it is on its way.
+async fn talk_until_answer(
+    conn: &quinn::Connection,
+    recv: &mut quinn::RecvStream,
+    buf: &mut Vec<u8>,
+    voice: &mut crate::queue::NewestReceiver<Vec<u8>>,
+    link: &Link,
+) -> Result<ServerMsg, LinkError> {
+    let answer = read_msg(recv, buf);
+    tokio::pin!(answer);
+    loop {
+        tokio::select! {
+            msg = &mut answer => return msg,
+            Some(packet) = voice.recv_within(crate::queue::VOICE_MAX_AGE) => {
+                if link.voice_pass.load(Ordering::Relaxed)
+                    && conn.send_datagram(bytes::Bytes::from(packet)).is_ok()
+                {
+                    link.handed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(packet) = conn.read_datagram() => link.incoming.push(packet.to_vec()),
+        }
+    }
 }
 
 async fn probe_media(conn: &quinn::Connection, pass: [u8; 32]) -> Result<(), LinkError> {
@@ -1580,7 +1704,7 @@ async fn run(
     mut recv: quinn::RecvStream,
     mut buf: Vec<u8>,
     mut cmd_rx: UnboundedReceiver<Cmd>,
-    events: UnboundedSender<Event>,
+    events: Feed,
     mut voice_out: crate::queue::NewestReceiver<Vec<u8>>,
     voice_in: std::sync::Arc<Inbox>,
     delay: tokio::sync::watch::Sender<Option<RoundTrip>>,
@@ -1770,7 +1894,7 @@ fn note_pong(
     true
 }
 
-fn drain(buf: &mut Vec<u8>, events: &UnboundedSender<Event>, mut on_pong: impl FnMut(u64)) -> bool {
+fn drain(buf: &mut Vec<u8>, events: &Feed, mut on_pong: impl FnMut(u64)) -> bool {
     loop {
         match decode_server_frame(buf) {
             Ok(Some((msg, n))) => {
@@ -1808,7 +1932,7 @@ fn drain(buf: &mut Vec<u8>, events: &UnboundedSender<Event>, mut on_pong: impl F
                     }
                     _ => continue,
                 };
-                if events.send(event).is_err() {
+                if !events.send(event) {
                     return false;
                 }
             }
@@ -2427,6 +2551,207 @@ mod tests {
         assert_eq!(chat.1, "still here");
     }
 
+    /// A TCP caller and somebody who watches, with a QUIC path that is 50 ms
+    /// away. The move then takes long enough for things to happen in it.
+    struct Moving {
+        caller: Live,
+        watcher: Live,
+        quic: SocketAddr,
+        fingerprint: [u8; 32],
+        pass: [u8; 32],
+        _server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Moving {
+        async fn start() -> Self {
+            let (port, fingerprint, pass, _server) = up().await;
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let path = crate::path::Path {
+                delay: Duration::from_millis(50),
+                jitter: Duration::ZERO,
+                loss: 0.0,
+            };
+            let quic = crate::path::relay(addr, path).await;
+            let url = invite(port, fingerprint, pass);
+            let watcher = connect(&url, "Jonas", 8, [0; 32]).await.unwrap();
+            let caller = connect_tcp(addr, fingerprint, "Mara", 7, pass, [0; 32])
+                .await
+                .unwrap();
+            Self {
+                caller,
+                watcher,
+                quic,
+                fingerprint,
+                pass,
+                _server,
+            }
+        }
+
+        fn go(&self) {
+            tokio::spawn(pursue_quic(
+                self.quic,
+                self.fingerprint,
+                "Mara".into(),
+                7,
+                self.pass,
+                None,
+                self.caller.link.clone(),
+            ));
+        }
+
+        /// Everything the caller was told up to the move, and a little after it.
+        async fn moved(&mut self) -> Vec<Event> {
+            let mut seen = Vec::new();
+            let wait = async {
+                loop {
+                    let event = self.caller.events.recv().await.expect("events closed");
+                    assert_ne!(event, Event::Disconnected, "the call dropped");
+                    let moved = matches!(event, Event::Moved { .. });
+                    seen.push(event);
+                    if moved {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .expect("the call did not move");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            while let Ok(event) = self.caller.events.try_recv() {
+                seen.push(event);
+            }
+            seen
+        }
+    }
+
+    #[tokio::test]
+    async fn a_muted_caller_is_never_open_during_the_move() {
+        let mut call = Moving::start().await;
+        call.caller.link.mute(true);
+        call.caller.link.deafen(true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while call.watcher.events.try_recv().is_ok() {}
+        call.go();
+        call.moved().await;
+        let mut arrivals = Vec::new();
+        while let Ok(event) = call.watcher.events.try_recv() {
+            match event {
+                Event::PeerJoined { muted, .. } | Event::Muted { muted, .. } => {
+                    arrivals.push(muted)
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(arrivals, [true], "the others saw the caller open");
+        // Deafened as well: nothing is sent to this caller.
+        let packet = ryme_proto::encode_voice(&ryme_proto::VoicePacket {
+            speaker: 0,
+            seq: 1,
+            timestamp: 480,
+            flags: 0,
+            payload: vec![4, 4],
+        });
+        call.watcher.voice.send(packet.unwrap());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let heard = std::iter::from_fn(|| call.caller.voice.try_recv());
+        let heard = heard.filter(|(_, packet)| ryme_proto::voice_ok(packet));
+        assert_eq!(heard.count(), 0, "a deafened caller was sent voice");
+    }
+
+    #[tokio::test]
+    async fn speech_and_chat_go_on_through_the_move() {
+        let mut call = Moving::start().await;
+        call.go();
+        let voice = call.caller.voice.clone();
+        let link = call.caller.link.clone();
+        let over = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&over);
+        let talking = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            let mut seq = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                tick.tick().await;
+                let packet = ryme_proto::VoicePacket {
+                    speaker: 0,
+                    seq,
+                    timestamp: seq * 960,
+                    flags: 0,
+                    payload: vec![1; 40],
+                };
+                voice.send(ryme_proto::encode_voice(&packet).unwrap());
+                // The server takes 30 control frames a second.
+                if seq % 4 == 0 {
+                    link.chat(format!("{seq}"));
+                }
+                seq += 1;
+            }
+            seq
+        });
+        call.moved().await;
+        over.store(true, Ordering::Relaxed);
+        let sent = talking.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut heard = Vec::new();
+        while let Some((_, packet)) = call.watcher.voice.try_recv() {
+            if let Ok(packet) = ryme_proto::decode_voice(&packet) {
+                heard.push(packet.seq);
+            }
+        }
+        let lost: Vec<u32> = (0..sent).filter(|seq| !heard.contains(seq)).collect();
+        assert!(
+            lost.is_empty(),
+            "of {sent} frames these were lost: {lost:?}"
+        );
+        let mut lines = Vec::new();
+        while let Ok(event) = call.watcher.events.try_recv() {
+            if let Event::Chat { text, .. } = event {
+                lines.push(text.parse::<u32>().unwrap());
+            }
+        }
+        let said: Vec<u32> = (0..sent).step_by(4).collect();
+        assert_eq!(lines, said);
+    }
+
+    #[tokio::test]
+    async fn the_history_is_shown_once_when_a_call_moves() {
+        let mut call = Moving::start().await;
+        call.watcher.link.chat("one");
+        call.caller.link.chat("two");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        call.go();
+        let mut lines = Vec::new();
+        for event in call.moved().await {
+            match event {
+                Event::Chat { text, .. } | Event::Past { text, .. } => lines.push(text),
+                _ => {}
+            }
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, ["one", "two"]);
+    }
+
+    /// Losing the race with the hang-up button must not leave a seat behind.
+    #[tokio::test]
+    async fn hanging_up_during_the_move_empties_the_seat() {
+        for wait in [150u64, 250, 350, 450] {
+            let mut call = Moving::start().await;
+            call.go();
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            call.caller.link.logout();
+            drop(call.caller);
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let mut there = 0i32;
+            while let Ok(event) = call.watcher.events.try_recv() {
+                match event {
+                    Event::PeerJoined { .. } => there += 1,
+                    Event::PeerLeft { .. } => there -= 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(there, 0, "logout after {wait} ms left somebody behind");
+        }
+    }
+
     #[tokio::test]
     async fn leaving_on_tcp_is_not_undone_when_quic_connects() {
         let (port, fingerprint, pass, _task) = up().await;
@@ -2786,6 +3111,151 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// The first address takes packets and never answers, as an IPv6 route
+    /// that leads nowhere does. One after the other, this took four seconds.
+    #[tokio::test]
+    async fn an_address_that_leads_nowhere_does_not_hold_up_the_join() {
+        let (port, fingerprint, _pass, _task) = up().await;
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nowhere = silent.local_addr().unwrap();
+        let _udp = std::net::UdpSocket::bind(nowhere).unwrap();
+        let good = SocketAddr::from(([127, 0, 0, 1], port));
+
+        let start = Instant::now();
+        let opened = open_first(vec![nowhere, good], fingerprint).await;
+        let (addr, _) = opened.expect("the good address");
+        assert_eq!(addr, good);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_next_address_is_tried_at_once_when_one_refuses() {
+        let (port, fingerprint, _pass, _task) = up().await;
+        let good = SocketAddr::from(([127, 0, 0, 1], port));
+        // Another certificate. It must not win, and it must not end the search.
+        let (other, _, _, _other) = up().await;
+        let wrong = SocketAddr::from(([127, 0, 0, 1], other));
+
+        let start = Instant::now();
+        let opened = open_first(vec![wrong, good], fingerprint).await;
+        assert_eq!(opened.expect("the good address").0, good);
+        assert!(start.elapsed() < NEXT_ADDRESS, "{:?}", start.elapsed());
+
+        let none = open_first(vec![wrong], fingerprint).await;
+        assert_eq!(none.err(), Some(LinkError::Pin));
+        assert_eq!(
+            open_first(Vec::new(), fingerprint).await.err(),
+            Some(LinkError::Unreachable)
+        );
+    }
+
+    #[test]
+    fn a_line_said_during_a_move_is_shown_and_an_old_one_is_not() {
+        let (tx, mut rx) = unbounded_channel();
+        let feed = Feed::new(tx, "Lobby".into());
+        let joined = |channel: &str| Event::Joined {
+            channel: channel.into(),
+            members: Vec::new(),
+            rooms: Vec::new(),
+        };
+        let past = |text: &str| Event::Past {
+            name: "Jonas".into(),
+            text: text.into(),
+            mine: false,
+        };
+        let chat = |text: &str| Event::Chat {
+            user_id: 1,
+            text: text.into(),
+        };
+        let mut lines = |events: Vec<Event>| {
+            for event in events {
+                assert!(feed.send(event));
+            }
+            let mut lines = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let Event::Past { text, .. } | Event::Chat { text, .. } = event {
+                    lines.push(text);
+                }
+            }
+            lines
+        };
+        assert_eq!(lines(vec![past("1"), chat("2")]), ["1", "2"]);
+        // "3" was said while the call was between the two connections.
+        let moved = vec![joined("Lobby"), past("1"), past("2"), past("3"), chat("4")];
+        assert_eq!(lines(moved), ["3", "4"]);
+        // Asking for the same room again brings no history.
+        assert_eq!(lines(vec![joined("Lobby"), chat("5")]), ["5"]);
+        assert_eq!(lines(vec![joined("Ranked"), past("a")]), ["a"]);
+        assert_eq!(lines(vec![Event::Left, joined("Ranked"), past("a")]), ["a"]);
+    }
+
+    /// Control and voice share one loop. A control stream nobody reads only
+    /// fills a buffer, so writing to it does not hold up the voice.
+    #[tokio::test]
+    async fn a_control_stream_that_is_not_read_does_not_stop_voice() {
+        let identity = crate::identity::Identity::generate().unwrap();
+        let fingerprint = identity.fingerprint;
+        let cert = rustls::pki_types::CertificateDer::from(identity.cert_der);
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key_der);
+        let mut config = quinn::ServerConfig::with_single_cert(vec![cert], key.into()).unwrap();
+        config.transport_config(Arc::new(crate::transport::quic()));
+        let server = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let deaf = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut buf = vec![0; 2048];
+            let n = recv.read(&mut buf).await.unwrap().unwrap();
+            let (probe, _) = ryme_proto::decode_client_frame(&buf[..n]).unwrap().unwrap();
+            let ClientMsg::Probe { nonce, .. } = probe else {
+                panic!("expected a probe, got {probe:?}");
+            };
+            let answer = |msg| ryme_proto::encode_server(&msg).unwrap();
+            let ack = answer(ServerMsg::ProbeAck { nonce });
+            send.write_all(&ack).await.unwrap();
+            let echo = conn.read_datagram().await.unwrap();
+            conn.send_datagram(echo).unwrap();
+            let welcome = answer(ServerMsg::Welcome {
+                user_id: 1,
+                resume: [1; 32],
+                rooms: Vec::new(),
+            });
+            send.write_all(&welcome).await.unwrap();
+            // The stream stays open and is never read again.
+            let mut heard = 0;
+            while let Ok(Ok(packet)) =
+                tokio::time::timeout(Duration::from_millis(500), conn.read_datagram()).await
+            {
+                heard += u32::from(ryme_proto::voice_ok(&packet));
+            }
+            drop((send, recv));
+            heard
+        });
+        let url = invite(port, fingerprint, [0; 32]);
+        let live = connect_room(&url, "Mara", 1, [0; 32], None).await.unwrap();
+        assert!(!live.tcp);
+        for seq in 0..50 {
+            // Far more than the 30 a second the server lets through.
+            for _ in 0..4 {
+                live.link.chat("x".repeat(400));
+            }
+            let packet = ryme_proto::VoicePacket {
+                speaker: 0,
+                seq,
+                timestamp: seq * 960,
+                flags: 0,
+                payload: vec![1; 40],
+            };
+            live.voice.send(ryme_proto::encode_voice(&packet).unwrap());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(deaf.await.unwrap(), 50);
     }
 
     #[test]

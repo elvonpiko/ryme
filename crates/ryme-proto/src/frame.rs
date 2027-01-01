@@ -107,7 +107,7 @@ fn decode_body<T: DeserializeOwned>(buf: &[u8]) -> Result<(T, usize), ProtoError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::ClientMsg;
+    use crate::control::{ClientMsg, ServerMsg};
 
     #[test]
     fn control_version_matches_protocol_version() {
@@ -115,9 +115,63 @@ mod tests {
         assert_eq!(REFUSAL_VERSION, 1);
     }
 
+    /// Every decoder takes bytes from a stranger. It may refuse them, and it
+    /// may not panic or claim more bytes than there are.
+    #[test]
+    fn broken_bytes_are_refused_without_a_panic() {
+        let mut dice = 0x9E37_79B9_7F4A_7C15u64;
+        let mut roll = move || {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            dice as usize
+        };
+        let real = [
+            encode_client(&ClientMsg::Hello {
+                name: "Mara".into(),
+                card: 4,
+                pass: [7; 32],
+                resume: [9; 32],
+            }),
+            encode_client(&ClientMsg::Chat { text: "hi".into() }),
+            encode_server(&ServerMsg::Joined {
+                channel: "Lobby".into(),
+                members: Vec::new(),
+                rooms: vec!["Lobby".into()],
+            }),
+            crate::encode_tagged(crate::TCP_VOICE, &[2; 40]),
+        ]
+        .map(Result::unwrap);
+        for round in 0..50_000 {
+            let mut bytes = if round % 3 == 0 {
+                (0..roll() % 200).map(|_| roll() as u8).collect()
+            } else {
+                real[round % real.len()].clone()
+            };
+            for _ in 0..roll() % 4 {
+                if !bytes.is_empty() {
+                    let at = roll() % bytes.len();
+                    bytes[at] = roll() as u8;
+                }
+            }
+            bytes.truncate(bytes.len() - roll() % (bytes.len() / 4 + 1));
+            if let Ok(Some((_, used))) = take_client_frame(&bytes) {
+                assert!(used <= bytes.len());
+            }
+            if let Ok(Some((_, used))) = decode_server_frame(&bytes) {
+                assert!(used <= bytes.len());
+            }
+            if let Ok(Some((_, _, used))) = crate::decode_tagged(&bytes) {
+                assert!(used <= bytes.len());
+            }
+            let _ = crate::decode_voice(&bytes);
+            let _ = crate::decode_probe(&bytes);
+            let _ = crate::parse_invite(&String::from_utf8_lossy(&bytes));
+        }
+    }
+
     #[test]
     fn a_refusal_is_read_across_versions_and_nothing_else_is() {
-        use crate::control::ServerMsg;
         let refusal = ServerMsg::Reject {
             reason: "another version".into(),
         };

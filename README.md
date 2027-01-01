@@ -34,7 +34,7 @@
 | **Server binary** | `3.0 MB` stripped (`3,053,760 B`, Linux `x86_64`), single Rust binary, zero DB |
 | **Server idle RAM** | `5.3 MiB` live `VmRSS` (`5,420 KiB`, bound on UDP+TCP, 4 workers) |
 | **Client** | Native Rust + Slint (`22 MB` stripped Linux `x86_64`), no Electron |
-| **Audio** | 48 kHz Opus (`20 ms`), pure-Rust WebRTC AEC3 (`sonora-aec3`), continuous on-device RNNoise (`Off` / `Balanced` / `Strong`) |
+| **Audio** | 48 kHz Opus (`20 ms`), pure-Rust WebRTC AEC3 (`sonora-aec3`), on-device RNNoise with one `Off` / `Balanced` / `Strong` control |
 | **Transport** | QUIC datagrams (UDP `1542`) + TLS 1.3 TCP fallback after 300 ms · 14 B voice header · DSCP EF |
 | **Compatibility** | Wire protocol v2 (decoupled from app patch/UI releases) |
 | **Platforms** | Client: Windows 10+ (x64), macOS 12+ (arm64 / Intel), Linux x86_64. Server: Linux `x86_64`, `aarch64`, `armv7` & Docker |
@@ -49,7 +49,7 @@ Binary install (Linux, Ed25519 + SHA-256 verified):
 curl -fsSL https://ryme.chat/install | sh
 ```
 
-Or Docker ([ghcr.io/elvonpiko/ryme-server:0.2.1](https://github.com/elvonpiko/ryme/pkgs/container/ryme-server)):
+Or Docker ([ghcr.io/elvonpiko/ryme-server:0.2.2](https://github.com/elvonpiko/ryme/pkgs/container/ryme-server)):
 
 ```sh
 mkdir ryme && cd ryme
@@ -77,6 +77,7 @@ Download from [ryme.chat](https://ryme.chat/#clients) or the [latest release](ht
 - Desktop only (no mobile or web clients).
 - Voice and memory-only room chat (no video, screen share, or ACL trees).
 - Global push-to-talk works on Windows; macOS/Linux use focused input (Wayland often restricts global keys).
+- A locked server stays locked across a restart. People who were already in can come back. Strangers stay out until the lock is opened.
 
 ## Build & test
 

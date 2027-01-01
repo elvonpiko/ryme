@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.2
+
+- The noise remover's output is one 10 ms frame late. The kept original is delayed to match, so a softened voice is no longer heard twice.
+- Echo cancellation is rebuilt only when the microphone or the speakers change, not on every shortage or stall, so people on speakers stop hearing themselves.
+- The level and the voice detector no longer follow what is left of an echo.
+- A gap in playback fades instead of clicking.
+- The playback margin grows when the machine runs short and is given back afterwards.
+- A dropped call is retried for about two minutes, including when the network is down.
+- A lost welcome no longer locks someone out as "already here".
+- A locked server lets people who were already in back after a restart. Strangers stay out.
+- A call that moves from TCP to QUIC keeps the same seat. The others do not see a leave and a join, mute stays, and the chat already on screen is not shown again.
+- Opening chat focuses the text field. Escape leaves chat.
+- The Status copy row, the audio counters, the second noise switch, and Speakerphone are gone.
+- Noise suppression is one Off / Balanced / Strong control. Old saved settings still load.
+
 ## 0.2.1
 
 - Replaced custom AEC with pure-Rust WebRTC AEC3 (`sonora-aec3`) and fixed render-ring alignment for clean headset pass-through and stronger echo cancellation.

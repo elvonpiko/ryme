@@ -171,9 +171,9 @@
       <ul>
         <li><strong>Lock-free I/O:</strong> ALSA (Linux) and <code>cpal</code> (Windows/macOS) exchange samples via <code>rtrb</code> SPSC rings.</li>
         <li><strong>Resampling &amp; conditioning:</strong> Windowed-sinc conversion to 48 kHz mono, 70 Hz biquad high-pass filter, look-ahead peak limiter (ceiling 0.9, 1 ms steps).</li>
-        <li><strong>WebRTC AEC3:</strong> Pure-Rust <code>sonora-aec3</code> acoustic echo cancellation running locally on capture and far-end render reference frames.</li>
-        <li><strong>RNNoise:</strong> Continuous on-device <code>nnnoiseless</code> on 10 ms (480-sample) frames with <code>Off</code>, <code>Balanced</code>, and <code>Strong</code> modes.</li>
-        <li><strong>Opus &amp; jitter cushion:</strong> Bundled Opus 1.3.1 (<code>opusic-sys</code>) in rock-solid <code>20 ms</code> frames; per-speaker adaptive cushion starting at <code>40 ms</code> (<code>20 ms</code> floor on QUIC, <code>35 ms</code> floor on TLS/TCP fallback) with Opus PLC on loss.</li>
+        <li><strong>WebRTC AEC3:</strong> Pure-Rust <code>sonora-aec3</code> acoustic echo cancellation running locally on capture and far-end render reference frames. It is rebuilt only when the microphone or the speakers change, not on every shortage or stall. The level and the voice detector ignore what is left of an echo.</li>
+        <li><strong>RNNoise:</strong> On-device <code>nnnoiseless</code> on 10 ms (480-sample) frames with one <code>Off</code> / <code>Balanced</code> / <code>Strong</code> control. The output is one 10 ms frame late. The kept original is delayed to match.</li>
+        <li><strong>Opus &amp; jitter cushion:</strong> Bundled Opus 1.3.1 (<code>opusic-sys</code>) in rock-solid <code>20 ms</code> frames; per-speaker adaptive cushion starting at <code>40 ms</code> (<code>20 ms</code> floor on QUIC, <code>35 ms</code> floor on TLS/TCP fallback) with Opus PLC on loss. A gap in playback fades instead of clicking. The playback margin grows when the machine runs short and is given back afterwards.</li>
       </ul>
 
       <h2>14-byte wire protocol v2</h2>
@@ -200,12 +200,13 @@
         <li><strong>Probe-verified promotion:</strong> Connections starting on TCP keep sending <code>RYMEPRB1</code> UDP probes and switch only after a reply round-trips.</li>
         <li><strong>DSCP EF (<code>0xB8</code>):</strong> Set best-effort on UDP and TCP voice sockets for router QoS prioritization.</li>
         <li><strong>Invite fragment:</strong> <code>https://ryme.chat/#host:port/&lt;86-char-base64url&gt;</code> packs the 32-byte cert SHA-256 and 32-byte rotatable admission token. Fragments never leave the browser.</li>
+        <li><strong>Dropped call:</strong> The client retries for about two minutes, including when the network is down. A lost welcome no longer locks someone out as already here.</li>
       </ul>
 
       <h2>Server relay &amp; limits</h2>
       <ul>
         <li><strong>Lock-free fanout:</strong> Validates the 14 B header, stamps <code>user_id</code>, and reads <code>RwLock&lt;HashMap&lt;u32, Arc&lt;[Recipient]&gt;&gt;&gt;</code>—mutations swap snapshots; packets never wait on hub state locks.</li>
-        <li><strong>Default limits:</strong> <code>MAX_PEOPLE = 32</code>, <code>MAX_ROOMS = 16</code>, <code>MAX_CONNECTIONS = 64</code>, <code>MAX_PER_IP_CONNECTIONS = 32</code>, <code>MAX_PER_IP_HANDSHAKES = 16</code>.</li>
+        <li><strong>Default limits:</strong> <code>MAX_PEOPLE = 32</code>, <code>MAX_ROOMS = 16</code>, <code>MAX_CONNECTIONS = 64</code>, <code>MAX_PER_IP_CONNECTIONS = 48</code>, <code>MAX_PER_IP_HANDSHAKES = 16</code>.</li>
         <li><strong>Tunable workers:</strong> <code>RYME_WORKERS</code> (1–64; lean auto default 1–4).</li>
       </ul>
 

@@ -72,6 +72,7 @@
         <li><strong>300 ms:</strong> If QUIC is still pending, TLS 1.3 over TCP races on the same port and cert.</li>
         <li><strong>Auto-promote:</strong> Even if TCP connects first, Ryme sends <code>RYMEPRB1</code> UDP probes and moves voice to QUIC once a reply arrives.</li>
         <li><strong>Mixed rooms:</strong> Each peer picks their own path independently; a slow TCP peer never stalls QUIC peers.</li>
+        <li><strong>Dropped call:</strong> The client retries for about two minutes, including when the network is down. A lost welcome no longer locks someone out as already here.</li>
       </ul>
 
       <h2>Firewall</h2>

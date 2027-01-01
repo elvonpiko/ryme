@@ -64,7 +64,7 @@
     </aside>
     <article class="prose" id="content">
       <h1>Desktop clients</h1>
-      <p class="lede">TL;DR: Native Rust + Slint app (no Electron), release <code>0.2.1</code>, wire protocol v2.</p>
+      <p class="lede">TL;DR: Native Rust + Slint app (no Electron), release <code>0.2.2</code>, wire protocol v2.</p>
 
       <h2>Install</h2>
       <div class="table-wrap">
@@ -103,14 +103,17 @@ sudo pacman -U ryme-x86_64.pkg.tar.zst</code></pre>
         <li>Pick a display name and click <strong>Join</strong>.</li>
         <li>Select a room—there is no saved invite list or account.</li>
       </ol>
-      <p><img src="/app.png?v=20261227" width="384" height="290" alt="Ryme after connecting, showing Room 1 and Room 2"></p>
+      <p>A dropped call is retried for about two minutes, including when the network is down. A lost welcome no longer locks someone out as already here.</p>
+      <p><img src="/app.png?v=0.2.2" width="384" height="290" alt="Ryme after connecting, showing Room 1 and Room 2"></p>
 
       <h2>Settings &amp; controls</h2>
       <ul>
-        <li><strong>Echo cancellation:</strong> pure-Rust WebRTC AEC3, on by default; toggle off for studio/headset setups.</li>
-        <li><strong>Noise suppression:</strong> continuous local RNNoise with <code>Off</code>, <code>Balanced</code>, and <code>Strong</code>.</li>
-        <li><strong>Audio:</strong> 48 kHz Opus in 20 ms frames with an adaptive jitter cushion and Opus PLC on loss.</li>
-        <li><strong>Live telemetry:</strong> <code>QUIC</code> / <code>TLS</code> badge plus RTT, jitter, and loss in Settings.</li>
+        <li><strong>Chat:</strong> opening chat focuses the text field. Escape leaves chat.</li>
+        <li><strong>Echo cancellation:</strong> pure-Rust WebRTC AEC3, on by default; toggle off for studio/headset setups. It is rebuilt only when the microphone or the speakers change.</li>
+        <li><strong>Noise suppression:</strong> one <code>Off</code> / <code>Balanced</code> / <code>Strong</code> control. Old saved settings still load.</li>
+        <li><strong>Audio:</strong> 48 kHz Opus in 20 ms frames with an adaptive jitter cushion and Opus PLC on loss. A gap in playback fades instead of clicking. The playback margin grows when the machine runs short and is given back afterwards.</li>
+        <li><strong>Live telemetry:</strong> <code>QUIC</code> / <code>TLS</code> badge plus RTT, jitter, and loss on the home card.</li>
+
         <li><strong>Push to talk:</strong> single key (<code>V</code> default). Global on Windows; focused on macOS/Linux (Wayland often restricts global keys).</li>
         <li><strong>Close &amp; quit:</strong> minimizes to tray during a call if <strong>Minimize to tray on close</strong> is on; otherwise quits cleanly (or use <strong>Quit Ryme</strong>).</li>
         <li><strong>Updates:</strong> manual button only—zero telemetry, zero background polling.</li>

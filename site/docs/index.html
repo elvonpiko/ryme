@@ -68,7 +68,7 @@
       <h2>What it is</h2>
       <ul>
         <li>48 kHz Opus voice (20 ms frames); server forwards bytes without decoding.</li>
-        <li>Local WebRTC AEC3 echo cancellation and continuous RNNoise (<code>Off</code> / <code>Balanced</code> / <code>Strong</code>).</li>
+        <li>Local WebRTC AEC3 echo cancellation and RNNoise with one <code>Off</code> / <code>Balanced</code> / <code>Strong</code> control.</li>
         <li>QUIC datagrams on UDP 1542; TLS 1.3 TCP fallback on port 1542 after 300 ms.</li>
         <li>Invite fragment pins the server cert; server-terminated TLS 1.3, not E2EE.</li>
         <li>Wire protocol v2 stays compatible across patch and UI releases.</li>

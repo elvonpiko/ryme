@@ -62,6 +62,12 @@ pub fn quic() -> quinn::TransportConfig {
     // A lost first packet is tried again after three of these. The default
     // waits a full second, and the call then starts on TCP instead.
     transport.initial_rtt(Duration::from_millis(100));
+    // Nothing is sent again when voice is lost, so an answer to every second
+    // packet is work for nothing. One for every ten, or after the usual 25 ms,
+    // is enough to notice a dead path and to measure the round trip.
+    let mut acks = quinn::AckFrequencyConfig::default();
+    acks.ack_eliciting_threshold(10u32.into());
+    transport.ack_frequency_config(Some(acks));
     // Mute, a left channel, and a missing microphone send no voice. A keepalive
     // inside the idle window is what keeps that session connected. A process
     // that died without a close still leaves the lobby, but only for this long.

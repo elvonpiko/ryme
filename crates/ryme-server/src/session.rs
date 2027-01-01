@@ -18,8 +18,11 @@ use crate::identity;
 use crate::queue::{self, FairReceiver, FairSender};
 
 /// Room history is up to 200 lines, sent when someone joins. The queue has to
-/// hold that burst. A frame that does not fit is dropped; it does not end the call.
+/// hold that burst. A line that does not fit is dropped. Anything else that does
+/// not fit ends the call, because the client would be wrong from then on.
 const CONTROL_QUEUE: usize = 256;
+/// Places that history leaves free for the frames that matter.
+const CONTROL_SPARE: usize = 32;
 const VOICE_PER_SPEAKER: usize = 8;
 // One packet per speaker in a full room is too few when the writer is late.
 // The age limit still drops anything older than 100 ms.
@@ -27,9 +30,10 @@ const VOICE_PER_LISTENER: usize = 256;
 const MAX_CONNECTIONS: usize = 64;
 /// Handshakes that have not finished yet. They must not take a seat.
 const MAX_HANDSHAKES: usize = 64;
-/// One address must not fill the server. A household NAT can still hold a
-/// small room.
-const MAX_PER_IP_CONNECTIONS: usize = 32;
+/// One address must not fill the server. A tunnel or a household NAT can still
+/// hold a full room, with places left for people who reconnect or move to QUIC
+/// before their old connection is closed.
+const MAX_PER_IP_CONNECTIONS: usize = 48;
 const MAX_PER_IP_HANDSHAKES: usize = 16;
 const CONTROL_PER_SECOND: u32 = 30;
 // A TCP read can deliver a backlog in one go. The outbound queue keeps the
@@ -41,6 +45,9 @@ const ADMIT_WAIT: Duration = Duration::from_secs(5);
 // A slow TCP write must not be cancelled. Two seconds was cutting a voice
 // frame in half on a laggy link and the session then dropped and reconnected.
 const WRITE_WAIT: Duration = Duration::from_secs(15);
+/// A failed accept usually means there are no free sockets. Asking again at once
+/// would only keep a core busy.
+pub(crate) const ACCEPT_AGAIN: Duration = Duration::from_millis(50);
 
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 static HANDSHAKES: AtomicUsize = AtomicUsize::new(0);
@@ -116,6 +123,13 @@ impl World {
                 for line in text.lines() {
                     if let Ok(card) = line.trim().parse::<u64>() {
                         hub.ban(card);
+                    }
+                }
+            }
+            if let Ok(text) = std::fs::read_to_string(dir.join("seats")) {
+                for line in text.lines() {
+                    if let Some((card, resume, prior)) = parse_seat(line) {
+                        hub.restore_seat(card, resume, prior);
                     }
                 }
             }
@@ -196,7 +210,13 @@ impl World {
             self.sync_voice_routes();
         }
         self.dispatch(&step, pipes);
+        self.store_seats();
         step.user_id
+    }
+
+    fn confirm(&mut self, id: u32) {
+        self.hub.confirm(id);
+        self.store_seats();
     }
 
     fn allow(&mut self, name: &str) {
@@ -217,6 +237,7 @@ impl World {
                 offer_control(pipes, msg);
             }
         }
+        self.store_seats();
     }
 
     fn kick(&mut self, id: u32) {
@@ -231,6 +252,7 @@ impl World {
                 offer_control(pipes, msg);
             }
         }
+        self.store_seats();
     }
 
     fn set_locked(&mut self, locked: bool) -> Result<(), String> {
@@ -264,7 +286,25 @@ impl World {
             self.hub.unban(card);
         }
         self.store_bans()?;
+        self.store_seats();
         Ok(())
+    }
+
+    fn store_seats(&mut self) {
+        let Some(dir) = &self.data else {
+            return;
+        };
+        let mut lines = String::new();
+        for (card, resume, prior) in self.hub.held_seats() {
+            lines.push_str(&format!(
+                "{card} {} {}\n",
+                hex32(&resume),
+                prior.as_ref().map(hex32).unwrap_or_else(|| "-".into())
+            ));
+        }
+        if let Err(err) = write_private(&dir.join("seats"), lines.as_bytes()) {
+            tracing::warn!(%err, "could not save who may reconnect");
+        }
     }
 
     fn hub_cards(&self) -> Vec<(u32, u64)> {
@@ -293,6 +333,63 @@ impl World {
             }
         }
     }
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn parse32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in text.as_bytes().chunks(2).enumerate() {
+        let hex = std::str::from_utf8(chunk).ok()?;
+        out[i] = u8::from_str_radix(hex, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn parse_seat(line: &str) -> Option<(u64, [u8; 32], Option<[u8; 32]>)> {
+    let mut parts = line.split_whitespace();
+    let card = parts.next()?.parse().ok()?;
+    let resume = parse32(parts.next()?)?;
+    let prior = match parts.next()? {
+        "-" => None,
+        text => Some(parse32(text)?),
+    };
+    if parts.next().is_some() || card == 0 || resume == [0; 32] {
+        return None;
+    }
+    Some((card, resume, prior))
+}
+
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_file_name({
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".tmp");
+        name
+    });
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    use std::io::Write;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn bump_ip(ip: IpAddr, handshake: bool, up: bool) -> bool {
@@ -512,6 +609,8 @@ fn drain_frames(
     pace: &mut Pace,
     pong: Option<&watch::Sender<Option<u64>>>,
 ) -> Result<FrameAction, ProtoError> {
+    // A join sent together with the hello says nothing about the welcome.
+    let welcomed = *user_id;
     loop {
         match take_client_frame(buf) {
             Err(ProtoError::Version) => {
@@ -543,6 +642,10 @@ fn drain_frames(
                     } else {
                         let _ = pipes.control.try_send(ServerMsg::Pong { token });
                     }
+                    // A ping is sent only after the welcome has been read.
+                    if let Some(id) = *user_id {
+                        world.lock().expect("hub").confirm(id);
+                    }
                     continue;
                 }
                 if let ClientMsg::Probe { pass, nonce } = msg {
@@ -567,6 +670,9 @@ fn drain_frames(
                 }
                 let is_logout = matches!(msg, ClientMsg::Logout);
                 let mut world = world.lock().expect("hub");
+                if let Some(id) = welcomed {
+                    world.confirm(id);
+                }
                 if let Some(id) = world.handle(*user_id, msg, pipes) {
                     *user_id = Some(id);
                 }
@@ -872,6 +978,9 @@ where
 }
 
 fn offer_control(pipes: &Pipes, msg: ServerMsg) {
+    if matches!(msg, ServerMsg::Past { .. }) && pipes.control.capacity() <= CONTROL_SPARE {
+        return;
+    }
     if pipes.control.try_send(msg).is_err() {
         let _ = pipes.close.try_send(());
     }
@@ -1047,6 +1156,7 @@ pub(crate) async fn listen_host(addr: SocketAddr, key: [u8; 32], world: Arc<Mute
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_HOST_CONNECTIONS));
     loop {
         let Ok((mut sock, _)) = listener.accept().await else {
+            tokio::time::sleep(ACCEPT_AGAIN).await;
             continue;
         };
         let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
@@ -1414,6 +1524,112 @@ mod tests {
         assert!(routes.targets(jonas).is_none());
     }
 
+    fn greet(world: &Mutex<World>, name: &str, card: u64, pipes: &Pipes) -> u32 {
+        let hello = ClientMsg::Hello {
+            name: name.into(),
+            card,
+            pass: [7; 32],
+            resume: [0; 32],
+        };
+        let id = world.lock().unwrap().handle(None, hello, pipes);
+        id.expect("admitted")
+    }
+
+    /// Two rooms full of history do not fit in the queue together. Losing old
+    /// lines is fine. Losing the call over them is not.
+    #[test]
+    fn looking_into_two_busy_rooms_does_not_hang_up() {
+        let world = world([7; 32], None);
+        world.lock().unwrap().allow("Ranked");
+        let (control, mut control_rx) = tokio::sync::mpsc::channel(CONTROL_QUEUE);
+        let (voice, _voice_rx) = queue::fair(4, 16, queue::VOICE_MAX_AGE);
+        let (close, mut close_rx) = tokio::sync::mpsc::channel(1);
+        let pipes = Pipes {
+            control,
+            voice,
+            close,
+        };
+        let join = |room: &str| ClientMsg::Join {
+            channel: room.into(),
+        };
+        let mara = greet(&world, "Mara", 1, &pipes);
+        for room in ["Lobby", "Ranked"] {
+            world.lock().unwrap().handle(Some(mara), join(room), &pipes);
+            for line in 0..200 {
+                let text = format!("{line}");
+                let mut world = world.lock().unwrap();
+                world.handle(Some(mara), ClientMsg::Chat { text }, &pipes);
+                while control_rx.try_recv().is_ok() {}
+            }
+        }
+        let _ = close_rx.try_recv();
+        for room in ["Lobby", "Ranked"] {
+            world.lock().unwrap().handle(Some(mara), join(room), &pipes);
+        }
+        assert!(close_rx.try_recv().is_err(), "the call was hung up");
+        let mut rooms = Vec::new();
+        while let Ok(msg) = control_rx.try_recv() {
+            if let ServerMsg::Joined { channel, .. } = msg {
+                rooms.push(channel);
+            }
+        }
+        assert_eq!(rooms, ["Lobby", "Ranked"]);
+    }
+
+    /// Broken and random frames, before and after a hello. Each connection has
+    /// to end or go on. None may panic, keep its person, or poison the lock.
+    #[tokio::test]
+    async fn rubbish_on_tcp_ends_only_that_connection() {
+        let world = world([7; 32], None);
+        let peer = SocketAddr::from(([203, 0, 113, 50], 1));
+        let mut dice = 0x9E37_79B9_7F4A_7C15u64;
+        let mut roll = move || {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            dice
+        };
+        let frame = |msg: &ClientMsg| {
+            encode_tagged(TCP_CONTROL, &ryme_proto::encode_client(msg).unwrap()).unwrap()
+        };
+        for round in 0..400u64 {
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let session = tokio::spawn(run_tcp(peer, server, Arc::clone(&world)));
+            let mut sent = Vec::new();
+            if round % 2 == 0 {
+                sent.extend(frame(&ClientMsg::Hello {
+                    name: "noise".into(),
+                    card: round + 1,
+                    pass: [7; 32],
+                    resume: [0; 32],
+                }));
+                sent.extend(frame(&ClientMsg::Join {
+                    channel: "Lobby".into(),
+                }));
+            }
+            let whole = sent.len();
+            sent.extend(frame(&ClientMsg::Chat { text: "hi".into() }));
+            sent.extend(encode_tagged(TCP_VOICE, &valid_voice(1, 1)).unwrap());
+            match round % 4 {
+                // Real frames with a few bytes changed.
+                0 | 1 => {
+                    for _ in 0..4 {
+                        let at = whole + roll() as usize % (sent.len() - whole);
+                        sent[at] = roll() as u8;
+                    }
+                }
+                // Anything at all.
+                _ => sent.extend((0..roll() % 3000).map(|_| roll() as u8)),
+            }
+            let _ = client.write_all(&sent).await;
+            drop(client);
+            session.await.expect("the session panicked");
+        }
+        let world = world.lock().expect("not poisoned");
+        assert_eq!(world.stats().1, 0);
+        assert!(world.pipes.is_empty());
+    }
+
     #[tokio::test]
     async fn deliver_voice_stamps_shared_bytes_without_mutating_caller_copy() {
         let world = world([7; 32], None);
@@ -1653,16 +1869,15 @@ mod tests {
     fn one_address_cannot_take_every_connection() {
         let home = "203.0.113.10".parse().unwrap();
         let other = "203.0.113.11".parse().unwrap();
-        let mut held = Vec::new();
+        // Other tests connect at the same time, so their places are not used up.
         for _ in 0..MAX_PER_IP_CONNECTIONS {
-            assert!(claim_connection(home));
-            held.push(home);
+            assert!(bump_ip(home, false, true));
         }
         assert!(!claim_connection(home));
         assert!(claim_connection(other));
         release_connection(other);
-        for ip in held {
-            release_connection(ip);
+        for _ in 0..MAX_PER_IP_CONNECTIONS {
+            bump_ip(home, false, false);
         }
         assert!(claim_connection(home));
         release_connection(home);

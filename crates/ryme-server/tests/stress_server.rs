@@ -1,7 +1,7 @@
 //! Server stress, concurrency, isolation, fallback, and DoS integration tests.
 //!
 //! `ryme-server` tracks process-wide connection/handshake counters (64 global,
-//! 32 per-IP connections, 16 per-IP handshakes). All tests share `TEST_LOCK`
+//! 48 per-IP connections, 16 per-IP handshakes). All tests share `TEST_LOCK`
 //! so parallel test threads inside this binary never starve one another on
 //! loopback `127.0.0.1`.
 

@@ -1794,10 +1794,7 @@ fn begin(
                     return;
                 }
                 let next = attempt.saturating_add(1);
-                if retry
-                    && matches!(err, LinkError::Unreachable | LinkError::Timeout)
-                    && pace(next).is_some()
-                {
+                if retry && passes(&err) && pace(next).is_some() {
                     let weak = weak.clone();
                     let slot = slot.clone();
                     let notices = notices.clone();
@@ -2382,25 +2379,51 @@ fn explain(err: LinkError) -> String {
     }
 }
 
-// A dropped call gets three attempts back. The new hello carries the previous
-// session secret, so the server closes the old one instead of waiting it out.
-const ATTEMPTS: u32 = 3;
+// A dropped call is tried again for about two minutes, which covers a router or
+// a server that restarts. The new hello carries the previous session secret, so
+// the server closes the old one instead of waiting it out.
+const ATTEMPTS: u32 = 20;
 const QUIET_WAIT: Duration = Duration::from_secs(1);
-const AGAIN_WAIT: Duration = Duration::from_secs(4);
+const AGAIN_WAIT: Duration = Duration::from_secs(5);
 const QUICK_DROP: Duration = Duration::from_secs(8);
 
+/// The wait before a try: 1, 2 and 4 seconds, then every 5. A try that gets no
+/// answer takes about 4 seconds more.
 fn pace(attempt: u32) -> Option<Duration> {
     if attempt >= ATTEMPTS {
         return None;
     }
-    Some(if attempt == 0 { QUIET_WAIT } else { AGAIN_WAIT })
+    Some(
+        QUIET_WAIT
+            .saturating_mul(1 << attempt.min(3))
+            .min(AGAIN_WAIT),
+    )
 }
 
-/// A call that dies immediately uses up one of the three tries. A call that
-/// lasted comes back once, from the start of that count.
+/// A call that dies immediately uses up one of the tries. A call that lasted
+/// comes back from the start of that count.
 fn next_try(attempt: u32, young: bool) -> Option<u32> {
     let next = if young { attempt.saturating_add(1) } else { 0 };
     pace(next).map(|_| next)
+}
+
+/// Whether the same hello can work a little later. A name does not resolve
+/// while the network is down, and this one resolved when the call began. A
+/// refusal is an answer, so it ends the tries.
+fn passes(err: &LinkError) -> bool {
+    match err {
+        LinkError::Unreachable | LinkError::Timeout | LinkError::Address => true,
+        LinkError::Invite | LinkError::Pin | LinkError::Rejected(_) => false,
+    }
+}
+
+/// Up to a quarter more. After a restart everyone in the room would otherwise
+/// knock in the same instant.
+fn spread(wait: Duration) -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    wait + wait.mul_f64(f64::from(nanos / 1_000 % 1_000) / 4_000.0)
 }
 
 fn pursue(
@@ -2419,7 +2442,7 @@ fn pursue(
     let task_rt = rt.clone();
     let notices = notices.clone();
     rt.spawn(async move {
-        tokio::time::sleep(wait).await;
+        tokio::time::sleep(spread(wait)).await;
         let _ = weak.upgrade_in_event_loop(move |ui| {
             if slot.lock().unwrap().generation != gen {
                 return;
@@ -2436,8 +2459,8 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        arrival, channels, chat_body, explain, first_link, next_try, pace, ping_label, place,
-        place_label, Arrival, Room, AGAIN_WAIT, ATTEMPTS, PING_STALE, QUIET_WAIT,
+        arrival, channels, chat_body, explain, first_link, next_try, pace, passes, ping_label,
+        place, place_label, spread, Arrival, Room, AGAIN_WAIT, ATTEMPTS, PING_STALE, QUIET_WAIT,
     };
     use ryme_proto::Invite;
     use ryme_server::{Event, LinkError};
@@ -2515,16 +2538,46 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_is_tried_three_times_and_then_stops() {
+    fn a_drop_is_tried_for_about_two_minutes_and_then_stops() {
         assert_eq!(pace(0), Some(QUIET_WAIT));
-        assert_eq!(pace(1), Some(AGAIN_WAIT));
+        assert_eq!(pace(1), Some(QUIET_WAIT * 2));
+        assert_eq!(pace(3), Some(AGAIN_WAIT));
         assert_eq!(pace(ATTEMPTS - 1), Some(AGAIN_WAIT));
         assert_eq!(pace(ATTEMPTS), None);
-        assert!(QUIET_WAIT < AGAIN_WAIT);
+        assert_eq!(pace(u32::MAX), None);
+        // With no network a try fails at once. With a silent server it takes
+        // four seconds. Both have to outlast a router that restarts.
+        let waits: Duration = (0..ATTEMPTS).filter_map(pace).sum();
+        assert!(waits >= Duration::from_secs(90), "{waits:?}");
+        let silent = waits + Duration::from_secs(4) * ATTEMPTS;
+        assert!(silent <= Duration::from_secs(180), "{silent:?}");
+    }
+
+    #[test]
+    fn a_call_that_lasted_starts_the_count_again() {
         assert_eq!(next_try(0, true), Some(1));
-        assert_eq!(next_try(1, true), Some(2));
-        assert_eq!(next_try(2, true), None);
-        assert_eq!(next_try(2, false), Some(0));
+        assert_eq!(next_try(ATTEMPTS - 2, true), Some(ATTEMPTS - 1));
+        assert_eq!(next_try(ATTEMPTS - 1, true), None);
+        assert_eq!(next_try(ATTEMPTS - 1, false), Some(0));
+    }
+
+    #[test]
+    fn a_network_that_is_down_is_retried_and_a_refusal_is_not() {
+        assert!(passes(&LinkError::Unreachable));
+        assert!(passes(&LinkError::Timeout));
+        assert!(passes(&LinkError::Address));
+        assert!(!passes(&LinkError::Pin));
+        assert!(!passes(&LinkError::Invite));
+        assert!(!passes(&LinkError::Rejected("room is locked".into())));
+    }
+
+    #[test]
+    fn a_wait_is_spread_by_at_most_a_quarter() {
+        let wait = spread(AGAIN_WAIT);
+        assert!(
+            wait >= AGAIN_WAIT && wait <= AGAIN_WAIT.mul_f64(1.25),
+            "{wait:?}"
+        );
     }
 
     #[test]

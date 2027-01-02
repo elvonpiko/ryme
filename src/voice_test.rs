@@ -1655,7 +1655,7 @@ fn run_four_speaker_room(
     let start = std::sync::Arc::new(std::sync::OnceLock::new());
     let mut handles = Vec::with_capacity(4);
 
-    for (idx, live) in clients.into_iter().enumerate() {
+    for (idx, mut live) in clients.into_iter().enumerate() {
         let speech_pcm = speech(duration_secs, pitches[idx]);
         let tcp_flag = use_tcp;
         let label_owned = label.to_string();
@@ -1672,6 +1672,7 @@ fn run_four_speaker_room(
             let mut tx_packets = 0usize;
             let mut rx_packets = 0usize;
             let mut seen_peers = std::collections::HashSet::new();
+            let mut dropped = false;
             let mut mixed_out = Vec::with_capacity(total_frames * FRAME);
             let empty = HashMap::new();
             let how = How {
@@ -1684,6 +1685,11 @@ fn run_four_speaker_room(
             for n in 0..total_frames {
                 let due = begin + Duration::from_millis((n as u64 + 1) * 10);
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                while let Ok(event) = live.events.try_recv() {
+                    if matches!(event, ryme_server::Event::Disconnected) {
+                        dropped = true;
+                    }
+                }
                 while let Some((arrived, pkt)) = live.voice.try_recv() {
                     if let Ok(v) = decode_voice(&pkt) {
                         seen_peers.insert(v.speaker);
@@ -1711,6 +1717,11 @@ fn run_four_speaker_room(
             // Drain tail frames so late packets settle cleanly.
             let drain_end = Instant::now() + Duration::from_millis(450);
             while Instant::now() < drain_end {
+                while let Ok(event) = live.events.try_recv() {
+                    if matches!(event, ryme_server::Event::Disconnected) {
+                        dropped = true;
+                    }
+                }
                 while let Some((arrived, pkt)) = live.voice.try_recv() {
                     if let Ok(v) = decode_voice(&pkt) {
                         seen_peers.insert(v.speaker);
@@ -1721,6 +1732,23 @@ fn run_four_speaker_room(
                 let mut mix = [0.0f32; FRAME];
                 speakers.mix(Instant::now(), &empty, &mut mix, |_, _| {});
                 mixed_out.extend_from_slice(&mix);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // A hostile path can still be holding the last packets after the
+            // audio tail. Keep listening without stretching the mixed clip.
+            let hear_end = Instant::now() + Duration::from_millis(700);
+            while seen_peers.len() < 3 && Instant::now() < hear_end {
+                while let Ok(event) = live.events.try_recv() {
+                    if matches!(event, ryme_server::Event::Disconnected) {
+                        dropped = true;
+                    }
+                }
+                while let Some((_arrived, pkt)) = live.voice.try_recv() {
+                    if let Ok(v) = decode_voice(&pkt) {
+                        seen_peers.insert(v.speaker);
+                    }
+                    rx_packets += 1;
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert_all_finite(&mixed_out, &format!("{label_owned}_p{idx}"));
@@ -1734,6 +1762,7 @@ fn run_four_speaker_room(
                 seen_peers.len(),
                 stats.target_ms,
                 stats.jitter_ms,
+                dropped,
             )
         }));
     }
@@ -1744,10 +1773,17 @@ fn run_four_speaker_room(
     let mut total_rx = 0usize;
     let mut total_tx = 0usize;
     for (idx, h) in handles.into_iter().enumerate() {
-        let (conc, out_rms, rx, tx, peers, target_ms, jitter_ms) = h.join().unwrap();
-        assert_eq!(peers, 3, "{label}: P{idx} heard only {peers}/3 peers");
+        let (conc, out_rms, rx, tx, peers, target_ms, jitter_ms, dropped) = h.join().unwrap();
         eprintln!(
             "  [{label}] P{idx}: rx={rx} tx={tx} concealed={conc} rms={out_rms:.4} target={target_ms:.1}ms jitter={jitter_ms:.1}ms"
+        );
+        assert!(
+            !dropped,
+            "{label}: P{idx} lost the call after rx={rx} tx={tx}"
+        );
+        assert_eq!(
+            peers, 3,
+            "{label}: P{idx} heard only {peers}/3 peers rx={rx} tx={tx}"
         );
         total_conc += conc;
         max_conc = max_conc.max(conc);

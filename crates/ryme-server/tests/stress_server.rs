@@ -312,7 +312,12 @@ async fn sixteen_rooms_strict_isolation() {
 
     for (r, p, live) in &peers {
         live.link.chat(format!("msg-r{r}-p{p}"));
-        for seq in 0..10u8 {
+    }
+    // One Opus frame every 20 ms. A burst older than the voice queue is dropped
+    // on purpose, and a loaded Windows runner can take longer than 450 ms to
+    // hand the packets back.
+    for seq in 0..10u8 {
+        for (r, p, live) in &peers {
             let pkt = encode_voice(&VoicePacket {
                 speaker: 0,
                 seq: seq as u32,
@@ -323,40 +328,53 @@ async fn sixteen_rooms_strict_isolation() {
             .unwrap();
             live.voice.send(pkt);
         }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(Duration::from_millis(450)).await;
 
     let mut total_voice_checked = 0usize;
     let mut total_chat_checked = 0usize;
-    for (r, _p, live) in &mut peers {
-        let prefix = format!("msg-r{r}-");
-        while let Ok(ev) = live.events.try_recv() {
-            if let Event::Chat { text, .. } = ev {
-                assert!(
-                    text.starts_with(&prefix),
-                    "cross-room chat leak: room {r} got {text:?}"
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        for (r, _p, live) in &mut peers {
+            let prefix = format!("msg-r{r}-");
+            while let Ok(ev) = live.events.try_recv() {
+                if let Event::Chat { text, .. } = ev {
+                    assert!(
+                        text.starts_with(&prefix),
+                        "cross-room chat leak: room {r} got {text:?}"
+                    );
+                    total_chat_checked += 1;
+                }
+            }
+            while let Some((_, raw)) = live.voice.try_recv() {
+                let pkt = decode_voice(&raw).unwrap();
+                assert_eq!(pkt.payload.len(), 3);
+                assert_eq!(
+                    pkt.payload[0], *r as u8,
+                    "cross-room voice leak: room {r} heard room {}",
+                    pkt.payload[0]
                 );
-                total_chat_checked += 1;
+                total_voice_checked += 1;
             }
         }
-        while let Some((_, raw)) = live.voice.try_recv() {
-            let pkt = decode_voice(&raw).unwrap();
-            assert_eq!(pkt.payload.len(), 3);
-            assert_eq!(
-                pkt.payload[0], *r as u8,
-                "cross-room voice leak: room {r} heard room {}",
-                pkt.payload[0]
-            );
-            total_voice_checked += 1;
+        if total_chat_checked >= 32 && total_voice_checked >= 160 {
+            break;
         }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     eprintln!(
         "16-room isolation: checked chat={total_chat_checked} voice={total_voice_checked}, leaks=0"
     );
-    assert!(total_chat_checked >= 32, "expected chat messages in rooms");
+    assert!(
+        total_chat_checked >= 32,
+        "expected chat messages in rooms, got {total_chat_checked}"
+    );
     assert!(
         total_voice_checked >= 160,
-        "expected voice packets in rooms"
+        "expected voice packets in rooms, got {total_voice_checked}"
     );
 
     let lives = peers.into_iter().map(|(_, _, l)| l).collect();
